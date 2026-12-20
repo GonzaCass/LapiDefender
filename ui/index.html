@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>LapiDefender</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="crt" aria-hidden="true"></div>
+  <!-- Bordes para redimensionar la ventana sin marco -->
+  <div class="edge n" data-edge="n"></div><div class="edge s" data-edge="s"></div>
+  <div class="edge e" data-edge="e"></div><div class="edge w" data-edge="w"></div>
+  <div class="edge ne" data-edge="ne"></div><div class="edge nw" data-edge="nw"></div>
+  <div class="edge se" data-edge="se"></div><div class="edge sw" data-edge="sw"></div>
+
+  <header class="titlebar" data-drag>
+    <canvas id="logoMark" class="logo-mark" width="16" height="16"></canvas>
+    <span class="px-text" data-px="LAPIDEFENDER" data-size="3"></span>
+    <span class="chip" id="versionChip">v—</span>
+    <span class="chip" id="adminChip">…</span>
+    <div class="spacer"></div>
+    <div class="win-btns">
+      <button data-win="min" title="Minimizar">_</button>
+      <button data-win="max" title="Maximizar">□</button>
+      <button data-win="close" class="close" title="Cerrar">X</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="sidebar">
+      <button class="nav active" data-page="home"><i data-icon="home"></i><span>Inicio</span></button>
+      <button class="nav" data-page="results"><i data-icon="list"></i><span>Resultados</span><b class="badge hidden" id="resultsBadge">0</b></button>
+      <button class="nav" data-page="system"><i data-icon="prompt"></i><span>Win+R y sistema</span></button>
+      <button class="nav" data-page="vault"><i data-icon="box"></i><span>Cuarentena</span><b class="badge hidden" id="vaultBadge">0</b></button>
+      <button class="nav alert" data-page="stolen"><i data-icon="alert"></i><span>¿Me robaron?</span></button>
+      <div class="nav-spacer"></div>
+      <button class="nav" data-page="about"><i data-icon="info"></i><span>Ajustes</span></button>
+      <div class="admin-box hidden" id="adminBox">
+        <p>Sin permisos de administrador algunas carpetas y registros quedan sin revisar.</p>
+        <button class="btn small" id="btnAdmin">Reiniciar como admin</button>
+      </div>
+    </nav>
+
+    <main class="content">
+      <!-- ============ INICIO ============ -->
+      <section class="page active" id="page-home">
+        <div class="hero box">
+          <canvas id="heroShield" class="hero-shield" width="16" height="16"></canvas>
+          <div class="hero-copy">
+            <div class="px-text" id="heroTitle" data-px="LISTO PARA ANALIZAR" data-size="4"></div>
+            <p id="heroSub">Elegí un análisis. Antes de mover cualquier archivo te mostramos la lista para que confirmes.</p>
+            <div class="stats">
+              <div class="stat"><b id="statHashes">—</b><span>firmas de malware</span></div>
+              <div class="stat"><b id="statVault">—</b><span>en cuarentena</span></div>
+              <div class="stat"><b id="statLast">—</b><span>último análisis</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="scanChooser">
+          <h2 class="section"><span class="px-text" data-px="ELEGI UN ANALISIS" data-size="2"></span></h2>
+          <div class="modes">
+            <button class="mode box" data-mode="quick">
+              <span class="tag green">Recomendado</span>
+              <i data-icon="bolt" class="big"></i>
+              <b>Rápido</b>
+              <small>Descargas, escritorio, inicio, AppData, Temp y los programas que están abiertos. Un par de minutos.</small>
+            </button>
+            <button class="mode box" data-mode="full">
+              <i data-icon="disk" class="big"></i>
+              <b>Discos completos</b>
+              <small>Todas las unidades fijas. Tarda más; podés seguir usando la PC.</small>
+            </button>
+            <button class="mode box" data-mode="path">
+              <i data-icon="folder" class="big"></i>
+              <b>Elegir carpeta</b>
+              <small>Un archivo o una carpeta puntual, por ejemplo un pendrive o algo que bajaste.</small>
+            </button>
+          </div>
+
+          <button class="clickfix box" id="btnClickfix">
+            <i data-icon="prompt" class="big"></i>
+            <span>
+              <b>¿Una página te pidió apretar Win + R y pegar algo?</b>
+              <small>Es la trampa «ClickFix» (falso captcha o «verificá que sos humano»). Revisamos el historial de Win+R, el inicio automático, las tareas programadas y los navegadores.</small>
+            </span>
+            <span class="btn">Revisar ahora ▶</span>
+          </button>
+        </div>
+
+        <div id="scanRunning" class="box running hidden">
+          <div class="run-head">
+            <span class="px-text" id="runTitle" data-px="ANALIZANDO" data-size="3"></span>
+            <span class="muted" id="runMode"></span>
+          </div>
+          <div class="pxbar"><div class="pxbar-fill" id="runBar"></div></div>
+          <div class="run-stats">
+            <div><b id="runScanned">0</b><span>archivos revisados</span></div>
+            <div><b id="runSkipped">0</b><span>omitidos</span></div>
+            <div><b id="runErrors">0</b><span>sin acceso</span></div>
+            <div><b id="runElapsed">0 s</b><span>tiempo</span></div>
+          </div>
+          <button class="btn ghost" id="btnCancel">Detener</button>
+        </div>
+      </section>
+
+      <!-- ============ RESULTADOS ============ -->
+      <section class="page" id="page-results">
+        <h1><span class="px-text" data-px="RESULTADOS" data-size="3"></span></h1>
+        <div id="resultsEmpty" class="box empty">
+          <p>Todavía no hiciste ningún análisis.</p>
+          <button class="btn" data-goto="home">Ir a analizar</button>
+        </div>
+        <div id="resultsBody" class="hidden">
+          <div class="box summary" id="resultsSummary"></div>
+          <div id="resultsList" class="list"></div>
+          <div class="actions" id="resultsActions">
+            <button class="btn danger" id="btnIsolate">Poner en cuarentena</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ SISTEMA / WIN+R ============ -->
+      <section class="page" id="page-system">
+        <h1><span class="px-text" data-px="WIN+R Y SISTEMA" data-size="3"></span></h1>
+        <div class="box explain">
+          <p><b>Cómo funciona la trampa:</b> una página falsa (captcha, error de Chrome, «arreglá tu cámara») te copia un comando y te pide <kbd>Win</kbd> + <kbd>R</kbd>, <kbd>Ctrl</kbd> + <kbd>V</kbd> y <kbd>Enter</kbd>. Ese comando baja un programa que roba contraseñas guardadas, cookies y sesiones abiertas, y suele dejarse programado para volver a arrancar.</p>
+          <p>Esta revisión no borra nada. Te muestra dónde encontró señales de ese tipo de comando.</p>
+        </div>
+        <div class="actions left"><button class="btn" id="btnAudit">Revisar el sistema</button></div>
+        <div id="auditBody"></div>
+      </section>
+
+      <!-- ============ CUARENTENA ============ -->
+      <section class="page" id="page-vault">
+        <h1><span class="px-text" data-px="CUARENTENA" data-size="3"></span></h1>
+        <div class="box explain">
+          <p>Los archivos aislados se guardan como datos inertes (no pueden ejecutarse). Si algo resultó ser legítimo, lo podés restaurar a su lugar.</p>
+        </div>
+        <div class="actions left"><button class="btn ghost" id="btnOpenVault">Abrir carpeta</button></div>
+        <div id="vaultList" class="list"></div>
+      </section>
+
+      <!-- ============ ME ROBARON ============ -->
+      <section class="page" id="page-stolen">
+        <h1><span class="px-text" data-px="ME ROBARON LA CUENTA" data-size="3"></span></h1>
+        <div class="box warn-box">
+          <p><b>Si pegaste un comando en Win+R, asumí que se llevaron las contraseñas y sesiones guardadas en el navegador.</b> Limpiar la PC no alcanza: las cookies robadas siguen sirviendo hasta que cierres esas sesiones. Hacé estos pasos <b>desde el celular u otra PC limpia</b>.</p>
+        </div>
+        <ol class="steps" id="stolenSteps">
+          <li data-step="mail"><label><input type="checkbox" /> <span><b>Cambiá la contraseña del mail principal</b> (con el que recuperás todo lo demás).</span></label></li>
+          <li data-step="sessions"><label><input type="checkbox" /> <span><b>Cerrá todas las sesiones abiertas</b> en cada cuenta importante:</span></label>
+            <div class="links">
+              <button class="btn small" data-link="google">Google</button>
+              <button class="btn small" data-link="microsoft">Microsoft</button>
+              <button class="btn small" data-link="instagram">Instagram</button>
+              <button class="btn small" data-link="facebook">Facebook</button>
+              <button class="btn small" data-link="steam">Steam</button>
+              <button class="btn small" data-link="discord">Discord</button>
+            </div>
+          </li>
+          <li data-step="2fa"><label><input type="checkbox" /> <span><b>Activá la verificación en dos pasos</b> con una app o llave, no por SMS si podés.</span></label></li>
+          <li data-step="saved"><label><input type="checkbox" /> <span><b>Cambiá todas las contraseñas que estaban guardadas en Chrome, Edge o Brave.</b> Estaban a la vista del programa.</span></label></li>
+          <li data-step="bank"><label><input type="checkbox" /> <span><b>Avisá al banco</b> si tenías tarjetas guardadas o el home banking abierto, y revisá los últimos movimientos.</span></label></li>
+          <li data-step="recovery"><label><input type="checkbox" /> <span><b>Revisá que no te hayan cambiado</b> el mail o el teléfono de recuperación de cada cuenta.</span></label></li>
+          <li data-step="pwned"><label><input type="checkbox" /> <span>Fijate si tu mail aparece en filtraciones conocidas.</span></label>
+            <div class="links"><button class="btn small" data-link="pwned">Have I Been Pwned</button></div>
+          </li>
+          <li data-step="pc"><label><input type="checkbox" /> <span><b>En esta PC:</b> corré el análisis rápido y la revisión de Win+R. Si aparece algo grave, lo más seguro es formatear (LapiFormateo te guía).</span></label>
+            <div class="links"><button class="btn small" data-goto="home">Análisis rápido</button><button class="btn small" data-goto="system">Revisar Win+R</button></div>
+          </li>
+        </ol>
+        <p class="muted">Lo que tildás queda guardado en esta PC para que sigas después. <button class="link" data-link="clickfix">Leer más sobre ClickFix (Microsoft)</button></p>
+      </section>
+
+      <!-- ============ AJUSTES ============ -->
+      <section class="page" id="page-about">
+        <h1><span class="px-text" data-px="AJUSTES" data-size="3"></span></h1>
+        <div class="box">
+          <div class="row"><span>Versión</span><b id="aboutVersion">—</b></div>
+          <div class="row"><span>Firmas SHA-256 (ESET Research)</span><b id="aboutHashes">—</b></div>
+          <div class="row"><span>Permisos</span><b id="aboutAdmin">—</b></div>
+          <div class="actions left">
+            <button class="btn" id="btnUpdate">Buscar actualización</button>
+            <button class="btn ghost" data-link="repo">Ver en GitHub</button>
+          </div>
+          <p class="muted" id="updateStatus"></p>
+        </div>
+        <div class="box">
+          <p class="muted">LapiDefender usa su propio motor: compara huellas SHA-256 de malware conocido publicadas por ESET Research (licencia BSD), aplica heurísticas propias y revisa la persistencia típica de ClickFix. No reemplaza a un antivirus residente; dejá activado Microsoft Defender.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirmación con resumen -->
+  <div class="modal hidden" id="modal">
+    <div class="modal-box box">
+      <div class="px-text" id="modalTitle" data-px="CONFIRMAR" data-size="3"></div>
+      <div id="modalBody"></div>
+      <div class="actions">
+        <button class="btn ghost" id="modalCancel">Cancelar</button>
+        <button class="btn danger" id="modalOk">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
