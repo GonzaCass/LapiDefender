@@ -19,7 +19,7 @@ use wry::{WebViewBuilder, http};
 use crate::{
     audit, definitions, icon_grid, integrity, native, offline, quarantine, repair, rules,
     scan::{self, Detection, Progress, Target},
-    signatures, updater,
+    shellmenu, signatures, updater, virustotal,
 };
 
 const INDEX: &str = include_str!("../ui/index.html");
@@ -41,6 +41,7 @@ const LINKS: &[(&str, &str)] = &[
 
 enum UserEvent {
     Reply(String),
+    Drop(String),
     Window(String),
     Exit,
 }
@@ -50,7 +51,12 @@ enum UserEvent {
 enum Command {
     Overview,
     DefinitionStatus,
-    StartScan { mode: String, path: Option<String> },
+    StartScan { mode: String, path: Option<String>, paths: Option<Vec<String>> },
+    FileInfo { path: String },
+    OpenVirusTotal { sha256: String },
+    VirusTotalLookup { sha256: String },
+    SetVirusTotalKey { key: Option<String> },
+    SetContextMenu { enabled: bool },
     ScanStatus,
     CancelScan,
     Isolate { indices: Vec<usize> },
@@ -104,6 +110,9 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 pub const ELEVATED_FLAG: &str = "--elevado";
 
+/// Ruta que llegó por el clic derecho del Explorador; la interfaz la analiza al abrir.
+static PENDING_SCAN: Mutex<Option<String>> = Mutex::new(None);
+
 fn app_data() -> PathBuf {
     native::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -126,6 +135,25 @@ fn set_admin_prompt(enabled: bool) -> Result<(), String> {
         std::fs::create_dir_all(app_data()).map_err(|e| e.to_string())?;
         std::fs::write(&marker, b"").map_err(|e| e.to_string())
     }
+}
+
+/// La copia instalada agrega el clic derecho la primera vez que se abre. Si después el usuario lo
+/// quita en Ajustes, no se vuelve a crear solo. La versión portable no toca el registro por su cuenta.
+fn offer_context_menu_once() {
+    let marker = app_data().join("context-menu-set");
+    let installed = std::env::current_exe().ok().is_some_and(|exe| {
+        let programs = app_data().parent().map(|local| local.join(r"Programs\LapiDefender"));
+        programs.is_some_and(|dir| exe.starts_with(dir))
+    });
+    if installed && !marker.exists() && shellmenu::install().is_ok() {
+        let _ = std::fs::create_dir_all(app_data());
+        let _ = std::fs::write(marker, b"");
+    }
+}
+
+fn mark_context_menu_choice() {
+    let _ = std::fs::create_dir_all(app_data());
+    let _ = std::fs::write(app_data().join("context-menu-set"), b"");
 }
 
 fn relaunch_elevated() -> Result<(), String> {
@@ -164,6 +192,9 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
                 "version": updater::CURRENT_VERSION,
                 "admin": is_admin(),
                 "adminPrompt": admin_prompt_enabled(),
+                "vtKey": virustotal::has_key(),
+                "contextMenu": shellmenu::enabled(),
+                "pendingScan": PENDING_SCAN.lock().unwrap_or_else(|p| p.into_inner()).take(),
                 "hashes": signatures::HASHES.len(),
                 "importedHashes": signatures::local().ok().map(|database| database.count()),
                 "bundledRules": rules::bundled_count(),
@@ -174,11 +205,17 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
             }))
         }
         Command::DefinitionStatus => Ok(json!(definitions::status())),
-        Command::StartScan { mode, path } => {
+        Command::StartScan { mode, path, paths } => {
             let target = match mode.as_str() {
                 "quick" => Target::Quick,
                 "full" => Target::Full,
-                "path" => Target::Path(PathBuf::from(path.ok_or("Elegí una carpeta o un archivo.")?)),
+                "path" => {
+                    let list: Vec<PathBuf> = paths.unwrap_or_default().into_iter().chain(path).map(PathBuf::from).collect();
+                    if list.is_empty() {
+                        return Err("Elegí una carpeta o un archivo.".into());
+                    }
+                    Target::Paths(list)
+                }
                 _ => return Err("Modo de análisis desconocido.".into()),
             };
             let progress = Arc::new(Progress::default());
@@ -343,6 +380,40 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
             shell_open(&root.to_string_lossy(), "open", None)?;
             Ok(json!({ "opened": true }))
         }
+        Command::FileInfo { path } => {
+            let path = PathBuf::from(path);
+            let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+            if !meta.is_file() {
+                return Err("No es un archivo.".into());
+            }
+            let file = std::fs::File::open(&path).map_err(|e| format!("No se pudo leer el archivo. {e}"))?;
+            let sha256 = scan::hash_stream(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "path": path,
+                "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                "bytes": meta.len(),
+                "sha256": sha256,
+                "signed": native::has_valid_signature(&path),
+            }))
+        }
+        Command::OpenVirusTotal { sha256 } => {
+            let url = virustotal::web_url(&sha256).ok_or("Huella SHA-256 inválida.")?;
+            shell_open(&url, "open", None)?;
+            Ok(json!({ "opened": true }))
+        }
+        Command::VirusTotalLookup { sha256 } => Ok(json!(virustotal::lookup(&sha256)?)),
+        Command::SetVirusTotalKey { key } => {
+            match key {
+                Some(key) => virustotal::save_key(&key)?,
+                None => virustotal::clear_key()?,
+            }
+            Ok(json!({ "vtKey": virustotal::has_key() }))
+        }
+        Command::SetContextMenu { enabled } => {
+            if enabled { shellmenu::install()? } else { shellmenu::remove()? }
+            mark_context_menu_choice();
+            Ok(json!({ "contextMenu": shellmenu::enabled() }))
+        }
         Command::SetAdminPrompt { enabled } => {
             set_admin_prompt(enabled)?;
             Ok(json!({ "adminPrompt": admin_prompt_enabled() }))
@@ -365,10 +436,15 @@ pub fn run() -> Result<(), String> {
     // Al abrirlo normal se ofrece el aviso de Windows para reabrir con permisos de administrador:
     // así se revisan carpetas del sistema, tareas de todos los usuarios y eventos de seguridad.
     // Si se cancela el aviso, sigue como usuario estándar.
-    let elevated_launch = std::env::args().any(|arg| arg == ELEVATED_FLAG);
-    if !is_admin() && !elevated_launch && admin_prompt_enabled() && relaunch_elevated().is_ok() {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let elevated_launch = args.iter().any(|arg| arg == ELEVATED_FLAG);
+    let pending = args.iter().position(|arg| arg == shellmenu::SCAN_FLAG).and_then(|i| args.get(i + 1)).cloned();
+    // Analizar un archivo desde el clic derecho no necesita permisos: no se pide el aviso de Windows.
+    if pending.is_none() && !is_admin() && !elevated_launch && admin_prompt_enabled() && relaunch_elevated().is_ok() {
         return Ok(());
     }
+    *PENDING_SCAN.lock().unwrap_or_else(|p| p.into_inner()) = pending;
+    offer_context_menu_once();
     // Datos de WebView2 separados por nivel de permisos, para que la instancia elevada no deje
     // archivos que después la normal no pueda abrir.
     let mut web_context = wry::WebContext::new(Some(
@@ -387,6 +463,7 @@ pub fn run() -> Result<(), String> {
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
     let ipc_proxy = proxy.clone();
+    let drop_proxy = proxy.clone();
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((12, 10, 26, 255))
         .with_custom_protocol("lapidefender".into(), |_id, request| {
@@ -399,6 +476,16 @@ pub fn run() -> Result<(), String> {
                 .header(http::header::CONTENT_TYPE, mime)
                 .body(body.as_bytes().to_vec().into())
                 .unwrap()
+        })
+        .with_drag_drop_handler(move |event| {
+            let message = match event {
+                wry::DragDropEvent::Enter { .. } => json!({ "kind": "enter" }),
+                wry::DragDropEvent::Leave => json!({ "kind": "leave" }),
+                wry::DragDropEvent::Drop { paths, .. } => json!({ "kind": "drop", "paths": paths }),
+                _ => return true,
+            };
+            let _ = drop_proxy.send_event(UserEvent::Drop(message.to_string()));
+            true
         })
         .with_ipc_handler(move |request| {
             if request.uri().scheme_str() != Some("http") || request.uri().host() != Some("lapidefender.localhost") {
@@ -434,6 +521,10 @@ pub fn run() -> Result<(), String> {
             }
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
                 let _ = webview.evaluate_script(&format!("window.__winState && window.__winState({})", window.is_maximized()));
+            }
+            Event::UserEvent(UserEvent::Drop(json)) => {
+                let safe = json.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+                let _ = webview.evaluate_script(&format!("window.__drop && window.__drop({safe})"));
             }
             Event::UserEvent(UserEvent::Reply(json)) => {
                 let safe = json.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");

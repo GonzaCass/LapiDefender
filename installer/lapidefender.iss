@@ -2,7 +2,7 @@
 ; %LOCALAPPDATA%\Programs\LapiDefender, sin pedir permisos de administrador.
 
 #define MyAppName "LapiDefender"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "GonzaCass"
 #define MyAppURL "https://github.com/GonzaCass/LapiDefender"
 #define MyAppExeName "LapiDefender.exe"
@@ -55,6 +55,11 @@ Source: "..\assets\LICENSE-UREQ.txt"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Registry]
+; La app crea el «Analizar con LapiDefender» del clic derecho al abrirse instalada; al desinstalar se quita.
+Root: HKCU; Subkey: "Software\Classes\*\shell\LapiDefender"; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\LapiDefender"; Flags: uninsdeletekey dontcreatekey
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\LapiDefender.exe.WebView2"

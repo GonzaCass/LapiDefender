@@ -19,6 +19,8 @@ The interface is in Spanish.
 - **Quick, full-drive or folder scans:**
   - The quick scan checks Downloads, Desktop, startup folders, AppData, ProgramData, Temp and the executables of running programs.
   - You can also scan every fixed drive, or a single file or folder such as a USB stick.
+- **Drag and drop or right-click:** drop files or folders on the window, or right-click → **Analizar con LapiDefender** (on Windows 11, under "Show more options").
+- **File card with VirusTotal:** scanning a single file shows its SHA-256 hash, whether it has a valid digital signature and a link to its VirusTotal report. With your free API key, the result shows inside the app. Only the hash is sent, never the file.
 - **Summary before anything moves:** every finding shows what it is, where it is and why it was flagged. Only the files you confirm are isolated.
 - **Reversible quarantine:** files are stored as inert data in `%LOCALAPPDATA%\LapiDefender\Quarantine` and can be restored to their original location.
 - **Win+R and system review (read-only):**
@@ -57,8 +59,8 @@ LapiDefender **does not replace a real-time antivirus**: keep Microsoft Defender
 
 Download from [Releases](https://github.com/GonzaCass/LapiDefender/releases/latest):
 
-- `LapiDefender-Setup-1.4.0.exe`: installs per user into `%LOCALAPPDATA%\Programs\LapiDefender` and uninstalls from Windows Settings.
-- `LapiDefender-1.4.0-portable-windows-x64.exe`: no installation needed.
+- `LapiDefender-Setup-1.5.0.exe`: installs per user into `%LOCALAPPDATA%\Programs\LapiDefender` and uninstalls from Windows Settings.
+- `LapiDefender-1.5.0-portable-windows-x64.exe`: no installation needed.
 
 **Requirements:** Windows 10 / 11 (x64) with WebView2, which comes pre-installed on Windows.
 

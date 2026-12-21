@@ -17,6 +17,8 @@
 - **Análisis rápido, de discos completos o de una carpeta:**
   - El análisis rápido revisa Descargas, Escritorio, las carpetas de inicio, AppData, ProgramData, Temp y los ejecutables de los programas abiertos.
   - También podés analizar todas las unidades fijas, o un archivo o carpeta puntual, como un pendrive.
+- **Arrastrar o clic derecho:** soltá archivos o carpetas en la ventana, o hacé clic derecho → **Analizar con LapiDefender** (en Windows 11, dentro de «Mostrar más opciones»).
+- **Ficha del archivo con VirusTotal:** al analizar un solo archivo se muestra su huella SHA-256, si tiene firma digital y un acceso a su informe en VirusTotal. Con tu clave de API gratuita, el resultado aparece dentro de la app. Solo se envía la huella, nunca el archivo.
 - **Resumen antes de mover nada:** cada hallazgo muestra qué es, dónde está y por qué se marcó. Solo se aíslan los archivos que confirmás.
 - **Cuarentena reversible:** los archivos se guardan como datos inertes en `%LOCALAPPDATA%\LapiDefender\Quarantine` y se pueden restaurar a su lugar.
 - **Revisión de Win+R y del sistema (solo lectura):**
@@ -55,8 +57,8 @@ LapiDefender **no reemplaza a un antivirus residente**: dejá activado Microsoft
 
 Descargá desde [Releases](https://github.com/GonzaCass/LapiDefender/releases/latest):
 
-- `LapiDefender-Setup-1.4.0.exe`: se instala para tu usuario en `%LOCALAPPDATA%\Programs\LapiDefender` y se desinstala desde Configuración de Windows.
-- `LapiDefender-1.4.0-portable-windows-x64.exe`: no requiere instalación.
+- `LapiDefender-Setup-1.5.0.exe`: se instala para tu usuario en `%LOCALAPPDATA%\Programs\LapiDefender` y se desinstala desde Configuración de Windows.
+- `LapiDefender-1.5.0-portable-windows-x64.exe`: no requiere instalación.
 
 **Requisitos:** Windows 10 / 11 (x64) con WebView2, que ya viene instalado en Windows.
 

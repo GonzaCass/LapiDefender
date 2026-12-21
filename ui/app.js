@@ -192,6 +192,11 @@ async function loadOverview() {
   $("aboutAdmin").textContent = overview.admin ? "Administrador" : "Usuario estándar";
   $("adminBox").classList.toggle("hidden", overview.admin);
   $("adminPromptToggle").checked = overview.adminPrompt;
+  $("contextMenuToggle").checked = overview.contextMenu;
+  $("dropHint").classList.toggle("hidden", !overview.admin);
+  $("vtKeyStatus").textContent = overview.vtKey ? "Guardada (cifrada con tu cuenta de Windows)" : "Sin cargar";
+  $("btnVtClear").classList.toggle("hidden", !overview.vtKey);
+  if (overview.pendingScan) scanPaths([overview.pendingScan]);
   $("statLast").textContent = localStorage.getItem("ld.lastScan") || "nunca";
 }
 function setBadge(id, n, calm = false) {
@@ -203,17 +208,23 @@ function setBadge(id, n, calm = false) {
 
 // ---------------------------------------------------------------- Análisis
 let pollTimer = null;
+let scanTargets = [];
 async function startScan(mode) {
-  let path = null;
-  if (mode === "path") {
-    const folder = await confirmDialog("QUE QUERES ANALIZAR", "<p>¿Querés analizar una carpeta entera o un solo archivo?</p>", "Una carpeta", "", "Un archivo");
-    const picked = await invoke("PickPath", { folder });
-    if (!picked.path) return;
-    path = picked.path;
-  }
+  if (mode !== "path") return beginScan(mode, []);
+  const folder = await confirmDialog("QUE QUERES ANALIZAR", "<p>¿Querés analizar una carpeta entera o un solo archivo?</p>", "Una carpeta", "", "Un archivo");
+  const picked = await invoke("PickPath", { folder });
+  if (picked.path) beginScan("path", [picked.path]);
+}
+function scanPaths(paths) {
+  go("home");
+  beginScan("path", paths);
+}
+async function beginScan(mode, paths) {
   try {
-    await invoke("StartScan", { mode, path });
+    await invoke("StartScan", { mode, paths });
   } catch (e) { return toast(e.message, "err"); }
+  scanTargets = paths;
+  const path = paths.length > 1 ? paths.length + " elementos" : paths[0];
   $("scanChooser").classList.add("hidden");
   $("scanRunning").classList.remove("hidden");
   $("runMode").textContent = mode === "quick" ? "Análisis rápido" : mode === "full" ? "Discos completos" : path;
@@ -279,7 +290,7 @@ function showResults(r) {
   const c = r.counts;
   $("resultsSummary").innerHTML = `
     <div><div class="big ${bad ? "bad" : "ok"}">${bad ? bad + " amenazas" : "Sin malware conocido"}</div>
-    <div class="muted">${esc(r.mode)} · ${c.scanned.toLocaleString("es-AR")} archivos en ${r.elapsed_seconds.toFixed(1)} s${r.cancelled ? " · detenido" : ""}</div></div>
+    <div class="muted">${esc(r.mode)} · ${c.scanned.toLocaleString("es-AR")} ${c.scanned === 1 ? "archivo" : "archivos"} en ${r.elapsed_seconds.toFixed(1)} s${r.cancelled ? " · detenido" : ""}</div></div>
     <div class="muted" style="margin-left:auto">${c.skipped.toLocaleString("es-AR")} omitidos · ${c.errors.toLocaleString("es-AR")} sin acceso · ${c.limited.toLocaleString("es-AR")} con lectura parcial</div>`;
   $("resultsList").innerHTML = dets.length ? dets.map((d, i) => {
     const k = CONF[d.confidence] || CONF.review;
@@ -290,11 +301,74 @@ function showResults(r) {
         <div class="path">${esc(d.path)}</div>
         <div class="signals">${d.labels.map(l => `<span class="tag gray">${esc(l)}</span>`).join("")}</div>
         <div class="muted" style="font-size:11.5px;margin-top:6px">${k.note}</div></div>
-      <div class="right">${fmtBytes(d.bytes)}</div></div>`;
+      <div class="right">${fmtBytes(d.bytes)}<button class="btn small ghost" data-vt-open="${esc(d.sha256)}">VirusTotal</button></div></div>`;
   }).join("") : `<div class="box empty"><p>Nada que aislar. 🎉</p></div>`;
   $("resultsActions").classList.toggle("hidden", !bad);
+  $("fileCard").classList.add("hidden");
+  if (scanTargets.length === 1 && !r.cancelled) {
+    // Si se analizó un solo archivo, se muestra su ficha (si es carpeta, FileInfo falla y no se muestra).
+    invoke("FileInfo", { path: scanTargets[0] }).then(info => { showFileCard(info, dets); go("results"); }).catch(() => {});
+  }
   if (dets.length || r.rules_warning) go("results");
 }
+
+function showFileCard(info, dets) {
+  const verdict = dets.some(canIsolate) ? ["red", "Malware conocido"] : dets.length ? ["violet", "Para revisar"] : ["green", "Sin coincidencias"];
+  const card = $("fileCard");
+  card.className = "box file-card";
+  card.innerHTML = `
+    <div class="file-head"><b>${esc(info.name || info.path)}</b>
+      <span class="tag ${verdict[0]}">${verdict[1]}</span>
+      ${info.signed ? `<span class="tag green">Firma digital válida</span>` : ""}</div>
+    <div class="path">${esc(info.path)} · ${fmtBytes(info.bytes)}</div>
+    <div class="hash-row"><span class="muted">SHA-256</span><code>${esc(info.sha256)}</code><button class="btn small ghost" data-copy="${esc(info.sha256)}">Copiar</button></div>
+    <div class="vt-result" id="vtResult">${overview && overview.vtKey ? "Consultando VirusTotal…" : "Para ver acá cuántos antivirus lo detectan, cargá tu clave gratuita de VirusTotal en Ajustes. O abrí el informe en el navegador."}</div>
+    <div class="actions left">
+      <button class="btn small" data-vt-open="${esc(info.sha256)}">Ver en VirusTotal</button>
+      ${overview && overview.vtKey ? `<button class="btn small ghost" data-vt-lookup="${esc(info.sha256)}">Consultar de nuevo</button>` : ""}
+    </div>
+    <p class="muted" style="font-size:11.5px">A VirusTotal solo se envía la huella SHA-256, nunca el archivo.</p>`;
+  if (!dets.length) $("resultsList").innerHTML = "";
+  if (overview && overview.vtKey) lookupVirusTotal(info.sha256);
+}
+
+async function lookupVirusTotal(sha256) {
+  const box = $("vtResult");
+  if (!box) return;
+  box.className = "vt-result";
+  box.textContent = "Consultando VirusTotal…";
+  try {
+    const r = await invoke("VirusTotalLookup", { sha256 });
+    if (!r.found) {
+      box.innerHTML = `<b>VirusTotal nunca vio este archivo.</b><small>No hay informes previos con esta huella. Si desconfiás, podés subirlo vos desde la página de VirusTotal.</small>`;
+      return;
+    }
+    const flagged = r.malicious + r.suspicious;
+    box.classList.add(r.malicious >= 3 ? "bad" : flagged ? "warn" : "ok");
+    const when = r.last_analysis ? new Date(r.last_analysis * 1000).toLocaleDateString("es-AR") : "";
+    box.innerHTML = `<b>${flagged ? `${r.malicious} de ${r.engines} antivirus lo marcan como malicioso${r.suspicious ? ` y ${r.suspicious} como sospechoso` : ""}.` : `Ninguno de ${r.engines} antivirus lo detecta.`}</b>
+      <small>${r.label ? "Clasificación: " + esc(r.label) + " · " : ""}${when ? "Último análisis: " + when : ""}</small>`;
+  } catch (e) {
+    box.classList.add("warn");
+    box.textContent = e.message;
+  }
+}
+
+document.addEventListener("click", ev => {
+  const open = ev.target.closest("[data-vt-open]");
+  if (open) return invoke("OpenVirusTotal", { sha256: open.dataset.vtOpen }).catch(e => toast(e.message, "err"));
+  const lookup = ev.target.closest("[data-vt-lookup]");
+  if (lookup) return lookupVirusTotal(lookup.dataset.vtLookup);
+  const copy = ev.target.closest("[data-copy]");
+  if (copy) navigator.clipboard.writeText(copy.dataset.copy).then(() => toast("Huella copiada."));
+});
+
+window.__drop = ev => {
+  $("dropOverlay").classList.toggle("hidden", ev.kind !== "enter");
+  if (ev.kind !== "drop" || !ev.paths || !ev.paths.length) return;
+  if ($("scanRunning").classList.contains("hidden")) scanPaths(ev.paths);
+  else toast("Esperá a que termine el análisis en curso.", "err");
+};
 
 async function isolateSelected() {
   const idx = [...document.querySelectorAll("#resultsList input:checked")].map(i => Number(i.dataset.index));
@@ -570,6 +644,30 @@ $("btnClickfix").onclick = () => { go("system"); runAudit(); };
 $("btnOpenVault").onclick = () => invoke("OpenVault").catch(e => toast(e.message, "err"));
 $("btnAdmin").onclick = () => invoke("RelaunchAdmin").catch(e => toast(e.message, "err"));
 $("btnUpdate").onclick = () => checkUpdate(false);
+$("contextMenuToggle").onchange = async ev => {
+  try {
+    const r = await invoke("SetContextMenu", { enabled: ev.target.checked });
+    ev.target.checked = r.contextMenu;
+    toast(r.contextMenu ? "Listo: clic derecho → Analizar con LapiDefender." : "Se quitó del clic derecho.");
+  } catch (e) { ev.target.checked = !ev.target.checked; toast(e.message, "err"); }
+};
+$("btnVtSave").onclick = async () => {
+  const key = $("vtKeyInput").value.trim();
+  if (!key) return toast("Pegá tu clave de VirusTotal.", "err");
+  try {
+    await invoke("SetVirusTotalKey", { key });
+    $("vtKeyInput").value = "";
+    await loadOverview();
+    toast("Clave guardada.");
+  } catch (e) { toast(e.message, "err"); }
+};
+$("btnVtClear").onclick = async () => {
+  try {
+    await invoke("SetVirusTotalKey", { key: null });
+    await loadOverview();
+    toast("Clave quitada.");
+  } catch (e) { toast(e.message, "err"); }
+};
 $("adminPromptToggle").onchange = async ev => {
   try {
     const r = await invoke("SetAdminPrompt", { enabled: ev.target.checked });

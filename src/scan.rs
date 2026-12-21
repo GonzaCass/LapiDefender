@@ -36,7 +36,7 @@ const ARCHIVE_COUNT: usize = 128;
 pub enum Target {
     Quick,
     Full,
-    Path(PathBuf),
+    Paths(Vec<PathBuf>),
 }
 
 impl Target {
@@ -44,7 +44,7 @@ impl Target {
         match self {
             Self::Quick => "Análisis rápido",
             Self::Full => "Discos locales",
-            Self::Path(_) => "Análisis personalizado",
+            Self::Paths(_) => "Análisis personalizado",
         }
     }
 }
@@ -144,17 +144,18 @@ pub fn run(target: &Target, progress: &Progress) -> Result<ResultSet, String> {
     let (roots, selected) = match target {
         Target::Quick => (quick_roots(), false),
         Target::Full => (fixed_drives(), false),
-        Target::Path(path) => {
-            let meta = fs::symlink_metadata(path)
-                .map_err(|error| format!("No se pudo consultar la ruta elegida. {error}"))?;
-            if meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE) != 0
-            {
-                return Err(
-                    "La ruta elegida es un enlace, un punto de reanálisis o un archivo remoto."
-                        .into(),
-                );
+        Target::Paths(paths) => {
+            for path in paths {
+                let meta = fs::symlink_metadata(path)
+                    .map_err(|error| format!("No se pudo consultar {}. {error}", path.display()))?;
+                if meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE) != 0 {
+                    return Err(format!(
+                        "{} es un enlace, un punto de reanálisis o un archivo remoto.",
+                        path.display()
+                    ));
+                }
             }
-            (vec![path.clone()], true)
+            (paths.clone(), true)
         }
     };
     if roots.is_empty() {

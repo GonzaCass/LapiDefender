@@ -11,15 +11,19 @@ mod quarantine;
 mod repair;
 mod rules;
 mod scan;
+mod shellmenu;
 mod signatures;
 mod updater;
+mod virustotal;
 
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // `--elevado` lo agrega LapiDefender al reabrirse con permisos de administrador.
-    if args.is_empty() || (args.len() == 1 && args[0] == gui::ELEVATED_FLAG) {
+    // `--escanear <ruta>` lo usa el clic derecho del Explorador para abrir la ventana con ese análisis.
+    let gui_flag = |arg: &std::ffi::OsString| arg == gui::ELEVATED_FLAG || arg == shellmenu::SCAN_FLAG;
+    if args.is_empty() || args.first().is_some_and(gui_flag) {
         return match gui::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -73,7 +77,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<String, String> {
         [command] if command == "analizar" =>
             serde_json::to_string_pretty(&scan::run(&scan::Target::Quick, &scan::Progress::default())?),
         [command, path] if command == "analizar" => {
-            let target = if path == "--completo" { scan::Target::Full } else { scan::Target::Path(PathBuf::from(path)) };
+            let target = if path == "--completo" { scan::Target::Full } else { scan::Target::Paths(vec![PathBuf::from(path)]) };
             serde_json::to_string_pretty(&scan::run(&target, &scan::Progress::default())?)
         }
         [command] if command == "firmas" => {

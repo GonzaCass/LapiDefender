@@ -76,9 +76,10 @@
             <button class="mode box" data-mode="path">
               <i data-icon="folder" class="big"></i>
               <b>Elegir carpeta</b>
-              <small>Un archivo o una carpeta puntual, por ejemplo un pendrive o algo que bajaste.</small>
+              <small>Un archivo o una carpeta puntual, por ejemplo un pendrive o algo que bajaste. También podés arrastrarlos a esta ventana.</small>
             </button>
           </div>
+          <p class="muted drop-hint hidden" id="dropHint">Con permisos de administrador, Windows no deja arrastrar archivos desde el Explorador. Usá clic derecho → <b>Analizar con LapiDefender</b> o «Elegir carpeta».</p>
 
           <button class="clickfix box" id="btnClickfix">
             <i data-icon="prompt" class="big"></i>
@@ -114,6 +115,7 @@
           <button class="btn" data-goto="home">Ir a analizar</button>
         </div>
         <div id="resultsBody" class="hidden">
+          <div id="fileCard" class="hidden"></div>
           <div class="box summary" id="resultsSummary"></div>
           <div class="box warn-box hidden" id="rulesWarning"></div>
           <div id="resultsList" class="list"></div>
@@ -214,12 +216,23 @@
           <div class="row"><span>Definiciones automáticas</span><b id="definitionStatus" aria-live="polite">Cargando…</b></div>
           <div class="row"><span>Permisos</span><b id="aboutAdmin">—</b></div>
           <label class="row toggle-row"><span>Pedir permisos de administrador al abrir<small>Recomendado: así se revisan carpetas del sistema, tareas de todos los usuarios y eventos de seguridad.</small></span><input type="checkbox" id="adminPromptToggle" /></label>
+          <label class="row toggle-row"><span>Mostrar «Analizar con LapiDefender» en el clic derecho<small>En Windows 11 aparece en «Mostrar más opciones». Analiza el archivo o la carpeta sin pedir permisos.</small></span><input type="checkbox" id="contextMenuToggle" /></label>
           <div class="actions left">
             <button class="btn" id="btnUpdate">Buscar actualización</button>
             <button class="btn ghost" data-link="repo">Ver en GitHub</button>
           </div>
           <p class="muted" id="updateStatus"></p>
         </div>
+        <details class="box" id="vtSettings">
+          <summary>VirusTotal</summary>
+          <p class="muted">En la ficha de cada archivo, «Ver en VirusTotal» abre el informe en el navegador. Para ver el resultado dentro de LapiDefender, pegá acá tu clave de API gratuita (está en tu perfil de virustotal.com, en «API key»). Solo se envía la huella SHA-256, nunca el archivo.</p>
+          <div class="row"><span>Clave de API</span><b id="vtKeyStatus">—</b></div>
+          <div class="key-row">
+            <input type="password" id="vtKeyInput" placeholder="Pegá tu clave de 64 caracteres" autocomplete="off" spellcheck="false" />
+            <button class="btn" id="btnVtSave">Guardar</button>
+            <button class="btn ghost hidden" id="btnVtClear">Quitar</button>
+          </div>
+        </details>
         <details class="box">
           <summary>Firmas y reglas propias</summary>
           <div class="row"><span>Firmas locales</span><b id="importedHashes">—</b></div>
@@ -235,6 +248,14 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="box">
+      <i data-icon="folder" class="big"></i>
+      <b>Soltá para analizar</b>
+      <small>Archivos o carpetas. No se mueve nada sin tu confirmación.</small>
+    </div>
   </div>
 
   <!-- Confirmación con resumen -->
