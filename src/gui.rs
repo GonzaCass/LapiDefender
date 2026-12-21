@@ -1,5 +1,6 @@
 //! Ventana de LapiDefender: WebView (tao + wry) con la interfaz retro de `ui/` y comandos IPC.
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
 };
@@ -16,8 +17,8 @@ use tao::{
 use wry::{WebViewBuilder, http};
 
 use crate::{
-    audit, icon_grid, native, quarantine,
-    scan::{self, Confidence, Detection, Progress, Target},
+    audit, definitions, icon_grid, integrity, native, offline, quarantine, repair, rules,
+    scan::{self, Detection, Progress, Target},
     signatures, updater,
 };
 
@@ -48,17 +49,28 @@ enum UserEvent {
 #[serde(tag = "cmd", content = "payload")]
 enum Command {
     Overview,
+    DefinitionStatus,
     StartScan { mode: String, path: Option<String> },
     ScanStatus,
     CancelScan,
     Isolate { indices: Vec<usize> },
     Audit,
+    Integrity,
+    OfflineInspect { mode: String, path: PathBuf },
+    OfflineIsolate { id: uuid::Uuid },
+    RepairList,
+    ApplyRepair { id: uuid::Uuid },
+    UndoRepair { id: uuid::Uuid },
+    ImportSignatures,
+    ImportRules,
+    ClearRules,
     VaultList,
     Restore { id: uuid::Uuid },
     PickPath { folder: bool },
     OpenLink { key: String },
     OpenVault,
     RelaunchAdmin,
+    SetAdminPrompt { enabled: bool },
     CheckUpdate,
     InstallUpdate { url: String },
 }
@@ -79,6 +91,8 @@ struct State {
     started: Option<std::time::Instant>,
     finished: Option<Value>,
     detections: Vec<Detection>,
+    repairs: HashMap<uuid::Uuid, repair::Change>,
+    offline_approvals: HashMap<uuid::Uuid, offline::Approval>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -86,6 +100,37 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut guard = STATE.lock().unwrap_or_else(|poison| poison.into_inner());
     f(guard.get_or_insert_with(State::default))
+}
+
+pub const ELEVATED_FLAG: &str = "--elevado";
+
+fn app_data() -> PathBuf {
+    native::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("LapiDefender")
+}
+
+/// Pedir admin al abrir está activado salvo que el usuario lo apague en Ajustes.
+fn admin_prompt_enabled() -> bool {
+    !app_data().join("no-admin-prompt").exists()
+}
+
+fn set_admin_prompt(enabled: bool) -> Result<(), String> {
+    let marker = app_data().join("no-admin-prompt");
+    if enabled {
+        match std::fs::remove_file(&marker) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        }
+    } else {
+        std::fs::create_dir_all(app_data()).map_err(|e| e.to_string())?;
+        std::fs::write(&marker, b"").map_err(|e| e.to_string())
+    }
+}
+
+fn relaunch_elevated() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    shell_open(&exe.to_string_lossy(), "runas", Some(ELEVATED_FLAG))
 }
 
 fn is_admin() -> bool {
@@ -114,14 +159,21 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
     match command {
         Command::Overview => {
             let vault = quarantine::list().map(|items| items.len()).unwrap_or(0);
+            let automatic = definitions::status();
             Ok(json!({
                 "version": updater::CURRENT_VERSION,
                 "admin": is_admin(),
+                "adminPrompt": admin_prompt_enabled(),
                 "hashes": signatures::HASHES.len(),
+                "importedHashes": signatures::local().ok().map(|database| database.count()),
+                "bundledRules": rules::bundled_count(),
+                "localRules": rules::local().ok().map(|local| local.as_ref().map_or(0, rules::Rules::count)),
                 "heuristics": signatures::HEURISTIC_COUNT,
                 "vault": vault,
+                "automatic": automatic,
             }))
         }
+        Command::DefinitionStatus => Ok(json!(definitions::status())),
         Command::StartScan { mode, path } => {
             let target = match mode.as_str() {
                 "quick" => Target::Quick,
@@ -184,7 +236,7 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
             let mut isolated = Vec::new();
             let mut failed = Vec::new();
             for detection in chosen {
-                if detection.confidence == Confidence::Review {
+                if !detection.confidence.can_isolate() {
                     failed.push(json!({ "path": detection.path, "error": "Es un indicio: revisalo a mano antes de borrarlo." }));
                     continue;
                 }
@@ -196,6 +248,69 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
             Ok(json!({ "isolated": isolated, "failed": failed }))
         }
         Command::Audit => Ok(serde_json::to_value(audit::run()).map_err(|e| e.to_string())?),
+        Command::Integrity => Ok(json!({ "sources": integrity::run() })),
+        Command::OfflineInspect { mode, path } => {
+            let mode = match mode.as_str() {
+                "windows" => offline::Mode::Windows,
+                "efi" => offline::Mode::Efi,
+                _ => return Err("Modo de recuperación desconocido.".into()),
+            };
+            with_state(|state| state.offline_approvals.clear());
+            let mut report = offline::inspect(&path, mode).map_err(|error| error.to_string())?;
+            let approvals = with_state(|state| {
+                state.offline_approvals.clear();
+                report.findings.iter_mut().map(|finding| finding.approval.take().map(|approval| {
+                    let id = uuid::Uuid::new_v4();
+                    state.offline_approvals.insert(id, approval);
+                    id
+                })).collect::<Vec<_>>()
+            });
+            Ok(json!({ "report": report, "approvals": approvals }))
+        }
+        Command::OfflineIsolate { id } => {
+            let approval = with_state(|state| state.offline_approvals.remove(&id))
+                .ok_or("Volvé a analizar el volumen.")?;
+            offline::isolate(&approval).map_err(|error| error.to_string())?;
+            Ok(json!({ "isolated": true }))
+        }
+        Command::RepairList => {
+            let choices = repair::options().map_err(|e| e.to_string())?;
+            let backups = repair::backups().map_err(|e| e.to_string())?;
+            let rows = with_state(|state| {
+                state.repairs.clear();
+                choices.into_iter().map(|choice| {
+                    let id = uuid::Uuid::new_v4();
+                    state.repairs.insert(id, choice.patch);
+                    json!({ "id": id, "title": choice.title, "detail": choice.detail })
+                }).collect::<Vec<_>>()
+            });
+            Ok(json!({ "choices": rows, "backups": backups }))
+        }
+        Command::ApplyRepair { id } => {
+            let patch = with_state(|state| state.repairs.remove(&id)).ok_or("Actualizá la lista de reparaciones.")?;
+            repair::apply(&patch).map_err(|e| e.to_string())?;
+            Ok(json!({ "applied": true }))
+        }
+        Command::UndoRepair { id } => {
+            repair::undo(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "undone": true }))
+        }
+        Command::ImportSignatures => {
+            let file = rfd::FileDialog::new().set_title("Importar firmas SHA-256")
+                .add_filter("Firmas SHA-256", &["hsb"]).pick_file();
+            let count = file.as_deref().map(signatures::import_hsb).transpose().map_err(|e| e.to_string())?;
+            Ok(json!({ "count": count }))
+        }
+        Command::ImportRules => {
+            let file = rfd::FileDialog::new().set_title("Importar reglas YARA")
+                .add_filter("Reglas YARA", &["yar", "yara"]).pick_file();
+            let count = file.as_deref().map(rules::import).transpose().map_err(|error| error.to_string())?;
+            Ok(json!({ "count": count }))
+        }
+        Command::ClearRules => {
+            rules::clear().map_err(|error| error.to_string())?;
+            Ok(json!({ "cleared": true }))
+        }
         Command::VaultList => {
             let entries = quarantine::list().map_err(|e| e.to_string())?;
             let rows: Vec<Value> = entries
@@ -228,9 +343,12 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
             shell_open(&root.to_string_lossy(), "open", None)?;
             Ok(json!({ "opened": true }))
         }
+        Command::SetAdminPrompt { enabled } => {
+            set_admin_prompt(enabled)?;
+            Ok(json!({ "adminPrompt": admin_prompt_enabled() }))
+        }
         Command::RelaunchAdmin => {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            shell_open(&exe.to_string_lossy(), "runas", None)?;
+            relaunch_elevated()?;
             let _ = proxy.send_event(UserEvent::Exit);
             Ok(json!({ "relaunched": true }))
         }
@@ -244,6 +362,18 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
 }
 
 pub fn run() -> Result<(), String> {
+    // Al abrirlo normal se ofrece el aviso de Windows para reabrir con permisos de administrador:
+    // así se revisan carpetas del sistema, tareas de todos los usuarios y eventos de seguridad.
+    // Si se cancela el aviso, sigue como usuario estándar.
+    let elevated_launch = std::env::args().any(|arg| arg == ELEVATED_FLAG);
+    if !is_admin() && !elevated_launch && admin_prompt_enabled() && relaunch_elevated().is_ok() {
+        return Ok(());
+    }
+    // Datos de WebView2 separados por nivel de permisos, para que la instancia elevada no deje
+    // archivos que después la normal no pueda abrir.
+    let mut web_context = wry::WebContext::new(Some(
+        app_data().join(if is_admin() { r"WebView2\admin" } else { r"WebView2\user" }),
+    ));
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let (rgba, size) = icon_grid::icon_rgba(4);
@@ -257,7 +387,7 @@ pub fn run() -> Result<(), String> {
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
     let ipc_proxy = proxy.clone();
-    let webview = WebViewBuilder::new()
+    let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((12, 10, 26, 255))
         .with_custom_protocol("lapidefender".into(), |_id, request| {
             let (mime, body) = match request.uri().path() {
@@ -271,6 +401,9 @@ pub fn run() -> Result<(), String> {
                 .unwrap()
         })
         .with_ipc_handler(move |request| {
+            if request.uri().scheme_str() != Some("http") || request.uri().host() != Some("lapidefender.localhost") {
+                return;
+            }
             let raw = request.body().to_string();
             if let Some(action) = raw.strip_prefix("win:") {
                 let _ = ipc_proxy.send_event(UserEvent::Window(action.to_string()));

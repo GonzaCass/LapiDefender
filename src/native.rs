@@ -33,6 +33,75 @@ pub fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
+pub fn command_arguments(arguments: &str) -> Option<Vec<String>> {
+    use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
+    if arguments.len() > 32_768 || arguments.contains('\0') {
+        return None;
+    }
+    // Windows treats the first argument as an executable, so provide a dummy one.
+    let input = wide(format!("fixture.exe {arguments}"));
+    let mut count = 0;
+    let raw = unsafe { CommandLineToArgvW(input.as_ptr(), &mut count) };
+    if raw.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        std::slice::from_raw_parts(raw, count as usize).iter().skip(1).map(|&value| {
+            let length = (0..).find(|&index| *value.add(index) == 0).unwrap();
+            String::from_utf16(std::slice::from_raw_parts(value, length)).ok()
+        }).collect()
+    };
+    unsafe { LocalFree(raw.cast()) };
+    result
+}
+
+pub fn on_local_drive(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false; };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+        _ => return false,
+    };
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    path.is_absolute() && matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3)
+}
+
+pub fn volume_id(path: &std::path::Path) -> io::Result<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+    let input = wide(path);
+    let mut mount = vec![0u16; 32_768];
+    if unsafe { GetVolumePathNameW(input.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut volume = [0u16; 96];
+    if unsafe { GetVolumeNameForVolumeMountPointW(mount.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = volume.iter().position(|&character| character == 0).unwrap_or(volume.len());
+    Ok(String::from_utf16_lossy(&volume[..end]).to_ascii_lowercase())
+}
+
+pub fn file_volume_id(file: &std::fs::File) -> io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
+    };
+    let mut path = vec![0u16; 32_768];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32,
+            FILE_NAME_OPENED | VOLUME_NAME_GUID,
+        )
+    } as usize;
+    if len == 0 || len >= path.len() {
+        return Err(io::Error::last_os_error());
+    }
+    let path = String::from_utf16_lossy(&path[..len]).to_ascii_lowercase();
+    let end = path.find("}\\").ok_or_else(|| io::Error::other("Volumen sin identificador."))? + 2;
+    Ok(path[..end].to_owned())
+}
+
 struct EventHandle(EVT_HANDLE);
 
 impl Drop for EventHandle {
@@ -163,36 +232,38 @@ pub fn windows_dir() -> io::Result<PathBuf> {
 }
 
 pub fn process_images() -> Vec<PathBuf> {
+    let mut buffer = vec![0; 32_768];
+    process_entries().unwrap_or_default().into_iter().filter_map(|(pid, _)| {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() { return None; }
+        let handle = ProcessHandle(handle);
+        let mut length = buffer.len() as u32;
+        let read = unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length) };
+        (read != 0).then(|| PathBuf::from(OsString::from_wide(&buffer[..length as usize])))
+    }).collect()
+}
+
+pub fn process_entries() -> io::Result<Vec<(u32, String)>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
+        return Err(io::Error::last_os_error());
     }
     let snapshot = ProcessHandle(snapshot);
     let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    let mut available = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
-    let mut buffer = vec![0; 32_768];
-    let mut paths = Vec::new();
-    while available {
-        let handle =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
-        if !handle.is_null() {
-            let handle = ProcessHandle(handle);
-            let mut length = buffer.len() as u32;
-            if unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length) }
-                != 0
-            {
-                paths.push(PathBuf::from(OsString::from_wide(
-                    &buffer[..length as usize],
-                )));
-            }
-        }
-        available = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        return Err(io::Error::last_os_error());
     }
-    paths
+    let mut processes = Vec::new();
+    loop {
+        let end = entry.szExeFile.iter().position(|&ch| ch == 0).unwrap_or(entry.szExeFile.len());
+        processes.push((entry.th32ProcessID, String::from_utf16_lossy(&entry.szExeFile[..end])));
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 { break; }
+    }
+    Ok(processes)
 }
 
-struct ProcessHandle(HANDLE);
+pub(crate) struct ProcessHandle(pub(crate) HANDLE);
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };

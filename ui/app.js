@@ -120,9 +120,11 @@ const ICONS = {
   info: ["..####..", ".#....#.", "#..##..#", "#......#", "#..##..#", "#..##..#", ".#....#.", "..####.."],
   bolt: ["....###.", "...###..", "..###...", ".######.", "....##..", "...##...", "..##....", ".#......"],
   disk: ["########", "#......#", "#.####.#", "#.#..#.#", "#.####.#", "#......#", "#....#.#", "########"],
+  wrench: ["......##", ".....#.#", "....#..#", "...#.##.", "..#.#...", ".#.#....", "#.#.....", "##......"],
+  rescue: ["..####..", ".#.##.#.", "#..##..#", "########", "########", "#..##..#", ".#.##.#.", "..####.."],
   folder: ["........", "###.....", "#..####.", "########", "#......#", "#......#", "#......#", "########"],
 };
-const ICON_TINT = { home: "#5eead4", list: "#c4b5fd", prompt: "#fbbf24", box: "#4ade80", alert: "#fbbf24", info: "#a29cd0", bolt: "#4ade80", disk: "#5eead4", folder: "#c4b5fd" };
+const ICON_TINT = { wrench: "#5eead4", rescue: "#fb7185", home: "#5eead4", list: "#c4b5fd", prompt: "#fbbf24", box: "#4ade80", alert: "#fbbf24", info: "#a29cd0", bolt: "#4ade80", disk: "#5eead4", folder: "#c4b5fd" };
 function iconSvg(name) {
   const grid = ICONS[name];
   let r = "";
@@ -135,6 +137,7 @@ function go(page) {
   document.querySelectorAll(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + page));
   document.querySelectorAll(".nav").forEach(n => n.classList.toggle("active", n.dataset.page === page));
   if (page === "vault") loadVault();
+  if (page === "repair") loadRepairs();
 }
 
 // ---------------------------------------------------------------- Modal de confirmación
@@ -155,12 +158,32 @@ function confirmDialog(title, html, okText, okClass = "danger", cancelText = "Ca
 
 // ---------------------------------------------------------------- Estado general
 let overview = null;
+let definitionTimer = null;
+function showDefinitions(automatic) {
+  const total = (overview.hashes + automatic.additional_hashes).toLocaleString("es-AR");
+  $("statHashes").textContent = total;
+  $("aboutHashes").textContent = total;
+  $("activeRules").textContent = overview.bundledRules.toLocaleString("es-AR");
+  $("definitionStatus").textContent = automatic.updating ? "Comprobando actualizaciones…" :
+    automatic.last_check ? "Actualizadas el " + new Date(automatic.last_check).toLocaleString("es-AR") :
+      "Base incluida activa";
+  clearTimeout(definitionTimer);
+  if (automatic.updating) {
+    definitionTimer = setTimeout(async () => {
+      try { showDefinitions(await invoke("DefinitionStatus")); }
+      catch (e) { $("definitionStatus").textContent = "Base disponible para el análisis"; }
+    }, 1200);
+  }
+}
+
 async function loadOverview() {
   overview = await invoke("Overview");
   $("versionChip").textContent = "v" + overview.version;
   $("aboutVersion").textContent = "v" + overview.version;
-  $("statHashes").textContent = overview.hashes.toLocaleString("es-AR");
-  $("aboutHashes").textContent = overview.hashes.toLocaleString("es-AR");
+  showDefinitions(overview.automatic);
+  $("importedHashes").textContent = overview.importedHashes == null ? "Base no disponible" : overview.importedHashes.toLocaleString("es-AR");
+  $("localRules").textContent = overview.localRules == null ? "Base no disponible" : overview.localRules.toLocaleString("es-AR");
+  $("btnClearRules").classList.toggle("hidden", overview.localRules === 0);
   $("statVault").textContent = overview.vault;
   setBadge("vaultBadge", overview.vault, true);
   const chip = $("adminChip");
@@ -168,6 +191,7 @@ async function loadOverview() {
   chip.className = "chip " + (overview.admin ? "ok" : "warn");
   $("aboutAdmin").textContent = overview.admin ? "Administrador" : "Usuario estándar";
   $("adminBox").classList.toggle("hidden", overview.admin);
+  $("adminPromptToggle").checked = overview.adminPrompt;
   $("statLast").textContent = localStorage.getItem("ld.lastScan") || "nunca";
 }
 function setBadge(id, n, calm = false) {
@@ -223,14 +247,20 @@ async function pollScan() {
 
 let lastResult = null;
 const CONF = {
-  known: { tag: "red", label: "Malware conocido", note: "Coincide byte a byte con una muestra registrada por ESET Research." },
+  known: { tag: "red", label: "Malware conocido", note: "Coincide con la huella SHA-256 de un archivo identificado como malicioso." },
+  imported: { tag: "amber", label: "Firma adicional", note: "Coincidencia exacta con una base adicional. Seleccioná el archivo si querés aislarlo." },
   archive: { tag: "amber", label: "Malware dentro de un ZIP", note: "Un archivo comprimido trae adentro una muestra conocida." },
+  pattern: { tag: "violet", label: "Regla YARA", note: "Encontró un patrón de detección para revisar." },
   review: { tag: "violet", label: "Para revisar", note: "Tiene rasgos sospechosos pero no es una coincidencia exacta. No se borra automáticamente." },
 };
+function canIsolate(detection) {
+  return ["known", "imported", "archive"].includes(detection.confidence);
+}
+
 function showResults(r) {
   lastResult = r;
   const dets = r.detections;
-  const bad = dets.filter(d => d.confidence !== "review").length;
+  const bad = dets.filter(canIsolate).length;
   setBadge("resultsBadge", dets.length);
   if (bad) {
     setPx("heroTitle", "AMENAZAS ENCONTRADAS", "var(--red)");
@@ -242,6 +272,8 @@ function showResults(r) {
     setPx("heroTitle", r.cancelled ? "ANALISIS DETENIDO" : "TODO LIMPIO", r.cancelled ? "var(--amber)" : "var(--green)");
     $("heroSub").textContent = r.cancelled ? "Detuviste el análisis antes de terminar." : "No se encontró malware conocido en lo que se revisó.";
   }
+  $("rulesWarning").textContent = r.rules_warning || "";
+  $("rulesWarning").classList.toggle("hidden", !r.rules_warning);
   $("resultsEmpty").classList.add("hidden");
   $("resultsBody").classList.remove("hidden");
   const c = r.counts;
@@ -251,9 +283,9 @@ function showResults(r) {
     <div class="muted" style="margin-left:auto">${c.skipped.toLocaleString("es-AR")} omitidos · ${c.errors.toLocaleString("es-AR")} sin acceso · ${c.limited.toLocaleString("es-AR")} con lectura parcial</div>`;
   $("resultsList").innerHTML = dets.length ? dets.map((d, i) => {
     const k = CONF[d.confidence] || CONF.review;
-    const canIsolate = d.confidence !== "review";
+    const eligible = canIsolate(d);
     return `<div class="item box">
-      <input type="checkbox" data-index="${i}" ${canIsolate ? "checked" : "disabled"} title="${canIsolate ? "Incluir en la cuarentena" : "Los indicios se revisan a mano"}">
+      <input type="checkbox" data-index="${i}" ${!eligible ? "disabled" : d.confidence === "imported" ? "" : "checked"} title="${eligible ? "Incluir en la cuarentena" : "Los indicios se revisan a mano"}">
       <div><div class="title"><span class="tag ${k.tag}">${k.label}</span> ${esc(d.path.split("\\").pop())}</div>
         <div class="path">${esc(d.path)}</div>
         <div class="signals">${d.labels.map(l => `<span class="tag gray">${esc(l)}</span>`).join("")}</div>
@@ -261,7 +293,7 @@ function showResults(r) {
       <div class="right">${fmtBytes(d.bytes)}</div></div>`;
   }).join("") : `<div class="box empty"><p>Nada que aislar. 🎉</p></div>`;
   $("resultsActions").classList.toggle("hidden", !bad);
-  if (dets.length) go("results");
+  if (dets.length || r.rules_warning) go("results");
 }
 
 async function isolateSelected() {
@@ -294,6 +326,131 @@ const LEVEL = {
   detection: ["red", "Detección"], action: ["amber", "Acción de seguridad"],
   review: ["violet", "Revisar"], info: ["gray", "Info"],
 };
+function findingRow(f) {
+  const [tag, label] = LEVEL[f.level] || LEVEL.review;
+  return '<div class="finding"><div class="ref"><span class="tag ' + tag + '">' + label + '</span> ' + esc(f.reference) +
+    (f.time ? ' <span class="muted">· ' + new Date(f.time).toLocaleString("es-AR") + '</span>' : '') +
+    '</div>' + f.signals.map(signal => '<div class="muted">▸ ' + esc(signal) + '</div>').join("") + '</div>';
+}
+// Los avisos informativos (frecuentes en apps legítimas) se agrupan plegados para no tapar lo importante.
+function sourceRows(sources) {
+  return sources.map(s => {
+    const main = s.findings.filter(f => f.level !== "info");
+    const info = s.findings.filter(f => f.level === "info");
+    const status = main.length ? '<span class="tag red">' + main.length + ' para revisar</span>'
+      : info.length ? '<span class="tag gray">' + info.length + ' informativos</span>'
+      : s.complete ? '<span class="tag green">OK</span>' : '';
+    return '<div class="source box"><div class="source-head"><b>' + esc(s.name) + '</b>' + status +
+      (s.complete ? '' : '<span class="tag amber">Lectura parcial</span>') + '</div>' +
+      (s.status ? '<div class="muted">' + esc(s.status) + '</div>' : '') +
+      main.map(findingRow).join("") +
+      (info.length ? '<details class="info-group"><summary>' + info.length +
+        (info.length === 1 ? ' aviso informativo' : ' avisos informativos') + ' (no indican infección por sí solos)</summary>' +
+        info.map(findingRow).join("") + '</details>' : '') + '</div>';
+  }).join("");
+}
+
+async function runIntegrity() {
+  const button = $("btnIntegrity");
+  button.disabled = true;
+  $("integrityBody").innerHTML = '<div class="box loading">Revisando memoria y archivos de controladores…</div>';
+  try {
+    const { sources } = await invoke("Integrity");
+    $("integrityBody").innerHTML = sourceRows(sources);
+  } catch (e) {
+    $("integrityBody").textContent = "";
+    toast(e.message, "err");
+  } finally { button.disabled = false; }
+}
+
+async function inspectOffline(mode) {
+  const buttons = document.querySelectorAll("[data-offline]");
+  const body = $("offlineBody");
+  buttons.forEach(button => { button.disabled = true; });
+  try {
+    const { path } = await invoke("PickPath", { folder: true });
+    if (!path) return;
+    body.innerHTML = '<div class="box loading">Revisando el volumen montado…</div>';
+    const { report, approvals } = await invoke("OfflineInspect", { mode, path });
+    body.innerHTML = '<div class="box offline-summary"><b>' + esc(report.mode) + '</b><div class="ref">' +
+      esc(report.root) + '</div><p class="stats-line">' + report.scanned.toLocaleString("es-AR") + ' archivos examinados · ' +
+      report.skipped.toLocaleString("es-AR") + ' omitidos · <b>' + report.findings.length + ' coincidencias</b></p>' +
+      report.coverage.map(row => '<div class="muted">' + esc(row) + '</div>').join("") + '</div>' +
+      report.findings.map(({ detection, references, detail }, index) =>
+        '<div class="item box wide"><div><div class="title">' + esc(detection.labels.join(" · ")) +
+        '</div><div class="ref">' + esc(detection.path) + '</div><div class="muted">' +
+        esc(detail) + '</div>' + references.map(row => '<div class="muted">' + esc(row) + '</div>').join("") +
+        '</div>' + (approvals[index] ? '<button class="btn small danger" data-offline-isolate="' +
+        esc(approvals[index]) + '">Aislar</button>' : '') + '</div>'
+      ).join("");
+  } catch (e) {
+    body.innerHTML = '<div class="box empty"><p>' + esc(e.message) + '</p></div>';
+  } finally {
+    buttons.forEach(button => { button.disabled = false; });
+  }
+}
+
+async function isolateOffline(button) {
+  const path = button.closest(".item").querySelector(".ref").textContent;
+  button.disabled = true;
+  if (!await confirmDialog("AISLAR ARCHIVO",
+    '<p>' + esc(path) + '</p><p>Se verificará la huella y se guardará una copia en Cuarentena.</p>', "Aislar")) {
+    button.disabled = false;
+    return;
+  }
+  try {
+    await invoke("OfflineIsolate", { id: button.dataset.offlineIsolate });
+    button.replaceWith(Object.assign(document.createElement("span"), { className: "tag green", textContent: "Aislado" }));
+    toast("Archivo en cuarentena.");
+    loadOverview();
+  } catch (e) {
+    button.textContent = "Volvé a analizar";
+    toast(e.message, "err");
+  }
+}
+
+let repairLoading = false;
+async function loadRepairs() {
+  if (repairLoading) return;
+  repairLoading = true;
+  $("btnRepair").disabled = true;
+  $("repairBody").innerHTML = '<div class="box loading">Buscando reparaciones posibles…</div>';
+  try {
+    const { choices, backups } = await invoke("RepairList");
+    const options = choices.map(({ id, title, detail }) =>
+      '<div class="item box wide"><div><div class="title">' + esc(title) + '</div><div class="muted">' + esc(detail) +
+      '</div></div><button class="btn small ghost" data-apply-repair="' + esc(id) + '">Aplicar</button></div>'
+    ).join("");
+    const history = backups.map(({ id, title, status, can_undo }) =>
+      '<div class="item box wide"><div><div class="title">' + esc(title) + '</div><div class="muted">' + esc(status) +
+      '</div></div>' + (can_undo ? '<button class="btn small ghost" data-undo-repair="' + esc(id) + '">Deshacer</button>' : '') + '</div>'
+    ).join("");
+    $("repairBody").innerHTML = (options || '<div class="box empty"><p>No hay nada para reparar: el navegador, el proxy y el inicio están en orden.</p></div>')
+      + (history ? '<div class="subhead">Respaldos</div>' + history : "");
+  } catch (e) {
+    $("repairBody").textContent = "";
+    toast(e.message, "err");
+  } finally {
+    repairLoading = false;
+    $("btnRepair").disabled = false;
+  }
+}
+
+async function confirmRepair(button, undo) {
+  const title = button.closest(".item").querySelector(".title").textContent;
+  const ok = await confirmDialog(undo ? "DESHACER CAMBIO" : "APLICAR REPARACION",
+    '<p>' + esc(title) + '</p><p>' + (undo
+      ? "Restaurá la entrada solo si sabés que es legítima."
+      : "Se guardará el estado anterior. Podés recuperarlo desde Respaldos.") + '</p>',
+    undo ? "Deshacer" : "Aplicar");
+  if (!ok) return;
+  button.disabled = true;
+  try {
+    await invoke(undo ? "UndoRepair" : "ApplyRepair", { id: undo ? button.dataset.undoRepair : button.dataset.applyRepair });
+    toast(undo ? "Cambio restaurado." : "Reparación aplicada.");
+  } catch (e) { toast(e.message, "err"); }
+  await loadRepairs();
+}
 async function runAudit() {
   const btn = $("btnAudit");
   btn.disabled = true;
@@ -395,14 +552,61 @@ document.addEventListener("click", ev => {
   if (mode) return startScan(mode.dataset.mode);
   const rest = ev.target.closest("[data-restore]");
   if (rest) return restore(rest.dataset.restore);
+  const apply = ev.target.closest("[data-apply-repair]");
+  if (apply) return confirmRepair(apply, false);
+  const undo = ev.target.closest("[data-undo-repair]");
+  if (undo) return confirmRepair(undo, true);
+  const offline = ev.target.closest("[data-offline]");
+  if (offline) return inspectOffline(offline.dataset.offline);
+  const offlineIsolate = ev.target.closest("[data-offline-isolate]");
+  if (offlineIsolate) return isolateOffline(offlineIsolate);
 });
 $("btnCancel").onclick = () => invoke("CancelScan");
 $("btnIsolate").onclick = isolateSelected;
 $("btnAudit").onclick = runAudit;
+$("btnIntegrity").onclick = runIntegrity;
+$("btnRepair").onclick = loadRepairs;
 $("btnClickfix").onclick = () => { go("system"); runAudit(); };
 $("btnOpenVault").onclick = () => invoke("OpenVault").catch(e => toast(e.message, "err"));
 $("btnAdmin").onclick = () => invoke("RelaunchAdmin").catch(e => toast(e.message, "err"));
 $("btnUpdate").onclick = () => checkUpdate(false);
+$("adminPromptToggle").onchange = async ev => {
+  try {
+    const r = await invoke("SetAdminPrompt", { enabled: ev.target.checked });
+    toast(r.adminPrompt ? "Al abrir, LapiDefender va a pedir permisos de administrador." : "LapiDefender va a abrir sin pedir permisos.");
+  } catch (e) { ev.target.checked = !ev.target.checked; toast(e.message, "err"); }
+};
+$("btnImportSignatures").onclick = async () => {
+  const ok = await confirmDialog("IMPORTAR FIRMAS",
+    "<p>Elegí una base .hsb de una fuente confiable. La importación reemplaza la base local anterior y conserva las firmas incluidas.</p>", "Elegir archivo");
+  if (!ok) return;
+  try {
+    const { count } = await invoke("ImportSignatures");
+    if (count !== null) { toast(count + " firmas importadas."); await loadOverview(); }
+  } catch (e) { toast(e.message, "err"); }
+};
+$("btnImportRules").onclick = async () => {
+  const button = $("btnImportRules");
+  button.disabled = true;
+  try {
+    const { count } = await invoke("ImportRules");
+    if (count !== null) {
+      toast(count + " reglas YARA importadas.");
+      await loadOverview();
+    }
+  } catch (e) { toast(e.message, "err"); }
+  finally { button.disabled = false; }
+};
+$("btnClearRules").onclick = async () => {
+  const ok = await confirmDialog("QUITAR REGLAS LOCALES",
+    "<p>Se quitará de LapiDefender el archivo de reglas YARA que importaste.</p>", "Quitar");
+  if (!ok) return;
+  try {
+    await invoke("ClearRules");
+    await loadOverview();
+    toast("Reglas locales quitadas.");
+  } catch (e) { toast(e.message, "err"); }
+};
 initSteps();
 loadOverview().catch(e => toast(e.message, "err"));
 setTimeout(() => checkUpdate(true), 2500);

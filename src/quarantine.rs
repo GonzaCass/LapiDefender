@@ -20,7 +20,7 @@ use windows_sys::Win32::{
 
 use crate::{
     native,
-    scan::{self, Confidence, Detection, MAX_FILE},
+    scan::{self, Detection, MAX_FILE},
 };
 
 const ENVELOPE: &[u8] = b"LapiDefender quarantine v1\n";
@@ -32,6 +32,8 @@ pub struct Entry {
     pub id: Uuid,
     pub recorded: DateTime<Utc>,
     pub detection: Detection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offline_volume: Option<String>,
 }
 
 impl Entry {
@@ -54,7 +56,7 @@ fn regular_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn initialize_root(path: &Path) -> io::Result<()> {
+pub(crate) fn initialize_root(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Ruta de cuarentena inválida"))?;
@@ -103,7 +105,7 @@ fn read_entry(vault: &Path, id: Uuid) -> io::Result<Entry> {
     Ok(entry)
 }
 
-fn valid_local_path(path: &Path) -> bool {
+pub(crate) fn valid_local_path(path: &Path) -> bool {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return false;
@@ -150,11 +152,37 @@ fn allowed_source(path: &Path, vault: &Path) -> io::Result<()> {
 }
 
 pub fn isolate(detection: &Detection) -> io::Result<Entry> {
-    isolate_at(&root()?, detection)
+    isolate_at(&root()?, detection, None)
 }
 
-fn isolate_at(vault: &Path, detection: &Detection) -> io::Result<Entry> {
-    if detection.confidence == Confidence::Review {
+pub(crate) fn isolate_offline(detection: &Detection, volume: &str) -> io::Result<Entry> {
+    isolate_at(&root()?, detection, Some(volume))
+}
+
+fn verify_offline_volume(path: &Path, expected: &str) -> io::Result<()> {
+    if native::volume_id(path)? != expected
+        || native::volume_id(&native::windows_dir()?)? == expected
+    {
+        return Err(io::Error::other(
+            "Volvé a conectar el volumen original de recuperación.",
+        ));
+    }
+    Ok(())
+}
+
+fn protected_boot_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("efi"))
+        || path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("BCD"))
+        || path.components().any(|component|
+            matches!(component, Component::Normal(name) if name.eq_ignore_ascii_case("EFI")))
+}
+
+fn isolate_at(
+    vault: &Path,
+    detection: &Detection,
+    offline_volume: Option<&str>,
+) -> io::Result<Entry> {
+    if !detection.confidence.can_isolate() {
         return Err(io::Error::other(
             "Hace falta una coincidencia de archivo para ponerlo en cuarentena.",
         ));
@@ -166,7 +194,23 @@ fn isolate_at(vault: &Path, detection: &Detection) -> io::Result<Entry> {
     }
     let path = fs::canonicalize(&detection.path)?;
     allowed_source(&path, vault)?;
+    if protected_boot_path(&path)
+        || (offline_volume.is_none()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sys")))
+    {
+        return Err(io::Error::other(
+            "El archivo de arranque o controlador requiere revisión en Recuperación.",
+        ));
+    }
     let mut source = scan::open_local_file(&path, true)?;
+    if let Some(volume) = offline_volume {
+        verify_offline_volume(&path, volume)?;
+        if native::file_volume_id(&source)? != volume {
+            return Err(io::Error::other("Cambió el volumen del archivo."));
+        }
+    }
     let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     if unsafe { GetFileInformationByHandle(source.as_raw_handle(), &mut information) } == 0 {
         return Err(io::Error::last_os_error());
@@ -189,6 +233,7 @@ fn isolate_at(vault: &Path, detection: &Detection) -> io::Result<Entry> {
         id: Uuid::new_v4(),
         recorded: Utc::now(),
         detection: detection.clone(),
+        offline_volume: offline_volume.map(str::to_owned),
     };
     entry.detection.path = path;
     let directory = vault.join(entry.id.to_string());
@@ -285,6 +330,9 @@ fn restore_at(vault: &Path, id: Uuid) -> io::Result<()> {
         return Err(io::Error::other("La carpeta original cambió de ubicación."));
     }
     allowed_source(path, vault)?;
+    if let Some(volume) = &entry.offline_volume {
+        verify_offline_volume(&parent, volume)?;
+    }
 
     let mut payload = scan::open_local_file(&vault.join(id.to_string()).join(PAYLOAD), false)?;
     if payload.metadata()?.len() != ENVELOPE.len() as u64 + entry.detection.bytes {
@@ -296,6 +344,11 @@ fn restore_at(vault: &Path, id: Uuid) -> io::Result<()> {
         return Err(io::Error::other("El respaldo no pertenece a LapiDefender."));
     }
     let mut staged = tempfile::NamedTempFile::new_in(&parent)?;
+    if let Some(volume) = &entry.offline_volume
+        && native::file_volume_id(staged.as_file())? != *volume
+    {
+        return Err(io::Error::other("Cambió el volumen de restauración."));
+    }
     let digest = copy_and_hash(payload, staged.as_file_mut())?;
     if digest != entry.detection.sha256 {
         return Err(io::Error::other(
@@ -312,6 +365,7 @@ fn restore_at(vault: &Path, id: Uuid) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::Confidence;
 
     fn record(path: &Path, bytes: &[u8]) -> Detection {
         Detection {
@@ -330,7 +384,7 @@ mod tests {
         let sample = temp.path().join("sample.txt");
         let data = b"This is an inert test file";
         fs::write(&sample, data).unwrap();
-        let entry = isolate_at(&vault, &record(&sample, data)).unwrap();
+        let entry = isolate_at(&vault, &record(&sample, data), None).unwrap();
         assert!(!sample.exists());
         assert_eq!(list_at(&vault).unwrap()[0].id, entry.id);
         fs::write(&sample, b"Other data").unwrap();
@@ -348,11 +402,41 @@ mod tests {
         let sample = temp.path().join("changed.txt");
         fs::write(&sample, b"new bytes").unwrap();
         let mut detection = record(&sample, b"old bytes");
-        assert!(isolate_at(&vault, &detection).is_err());
+        assert!(isolate_at(&vault, &detection, None).is_err());
         assert_eq!(fs::read(&sample).unwrap(), b"new bytes");
         detection = record(&sample, b"new bytes");
         detection.confidence = Confidence::Review;
-        assert!(isolate_at(&vault, &detection).is_err());
+        assert!(isolate_at(&vault, &detection, None).is_err());
         assert!(list_at(&vault).unwrap().is_empty());
+    }
+
+    #[test]
+    fn offline_quarantine_requires_the_original_volume() {
+        let directory = std::env::current_dir().unwrap().join("target");
+        let temp = tempfile::tempdir_in(directory).unwrap();
+        let vault = temp.path().join("Quarantine");
+        let sample = temp.path().join("sample.txt");
+        let data = b"Inert data for a volume identity test";
+        fs::write(&sample, data).unwrap();
+        let detection = record(&sample, data);
+        assert!(isolate_at(&vault, &detection, Some("wrong-volume")).is_err());
+        assert!(sample.exists());
+        let volume = native::volume_id(&sample).unwrap();
+        if volume == native::volume_id(&native::windows_dir().unwrap()).unwrap() {
+            assert!(isolate_at(&vault, &detection, Some(&volume)).is_err());
+            return;
+        }
+        let entry = isolate_at(&vault, &detection, Some(&volume)).unwrap();
+        assert!(!sample.exists());
+        let manifest = vault.join(entry.id.to_string()).join(METADATA);
+        let original = fs::read(&manifest).unwrap();
+        let mut changed = entry.clone();
+        changed.offline_volume = Some("wrong-volume".into());
+        fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(restore_at(&vault, entry.id).is_err());
+        assert!(!sample.exists());
+        fs::write(&manifest, original).unwrap();
+        restore_at(&vault, entry.id).unwrap();
+        assert_eq!(fs::read(&sample).unwrap(), data);
     }
 }

@@ -24,10 +24,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{audit, native, signatures};
+use crate::{audit, definitions, native, rules, signatures};
 
 pub const MAX_FILE: u64 = 128 * 1024 * 1024;
-const MAX_RULE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_RULE_BYTES: u64 = 32 * 1024 * 1024;
 const ARCHIVE_ENTRY: u64 = 12 * 1024 * 1024;
 const ARCHIVE_TOTAL: u64 = 32 * 1024 * 1024;
 const ARCHIVE_COUNT: usize = 128;
@@ -53,15 +53,25 @@ impl Target {
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
     Known,
+    Imported,
     Archive,
+    Pattern,
     Review,
+}
+
+impl Confidence {
+    pub fn can_isolate(self) -> bool {
+        !matches!(self, Self::Pattern | Self::Review)
+    }
 }
 
 impl fmt::Display for Confidence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Known => "Firma SHA-256",
+            Self::Imported => "Firma importada",
             Self::Archive => "Firma dentro de un ZIP",
+            Self::Pattern => "Regla YARA",
             Self::Review => "Indicio para revisar",
         })
     }
@@ -112,12 +122,26 @@ pub struct ResultSet {
     pub cancelled: bool,
     pub elapsed_seconds: f64,
     pub detections: Vec<Detection>,
+    pub rules_warning: Option<String>,
+}
+
+struct FileSignatures<'a> {
+    hashes: &'a HashMap<&'a str, &'a str>,
+    imported: &'a signatures::Imported,
+    rules: Option<&'a rules::Rules>,
+    automatic: Option<&'a definitions::Snapshot>,
 }
 
 pub fn run(target: &Target, progress: &Progress) -> Result<ResultSet, String> {
     let start = std::time::Instant::now();
-    let hashes = &*signatures::HASHES;
-    let (roots, explicit_file) = match target {
+    let automatic = definitions::snapshot();
+    let imported = signatures::local().map_err(|error| format!("Base local de firmas: {error}"))?;
+    let (local_rules, rules_warning) = match rules::local() {
+        Ok(local) => (local, None),
+        Err(error) => (None, Some(format!("Reglas YARA locales: {error}"))),
+    };
+    let signatures = FileSignatures { hashes: &signatures::HASHES, imported: &imported, rules: local_rules.as_ref(), automatic: Some(&automatic) };
+    let (roots, selected) = match target {
         Target::Quick => (quick_roots(), false),
         Target::Full => (fixed_drives(), false),
         Target::Path(path) => {
@@ -130,7 +154,7 @@ pub fn run(target: &Target, progress: &Progress) -> Result<ResultSet, String> {
                         .into(),
                 );
             }
-            (vec![path.clone()], meta.is_file())
+            (vec![path.clone()], true)
         }
     };
     if roots.is_empty() {
@@ -183,7 +207,7 @@ pub fn run(target: &Target, progress: &Progress) -> Result<ResultSet, String> {
                 if progress.cancelled.load(Relaxed) {
                     return None;
                 }
-                match examine(&path, explicit_file, !quick, hashes, progress) {
+                match examine(&path, selected, !quick, &signatures, progress) {
                     Ok(detection) => detection,
                     Err(_) => {
                         progress.errors.fetch_add(1, Relaxed);
@@ -207,6 +231,7 @@ pub fn run(target: &Target, progress: &Progress) -> Result<ResultSet, String> {
         cancelled: progress.cancelled.load(Relaxed),
         elapsed_seconds: start.elapsed().as_secs_f64(),
         detections,
+        rules_warning,
     })
 }
 
@@ -350,6 +375,9 @@ pub fn open_local_file(path: &Path, removable: bool) -> io::Result<File> {
 }
 
 fn executable_name(name: &str) -> bool {
+    if ["manifest.json", "prompt-default.json"].iter().any(|expected| name.eq_ignore_ascii_case(expected)) {
+        return true;
+    }
     matches!(
         name.rsplit_once('.')
             .map(|(_, ext)| ext.to_ascii_lowercase())
@@ -419,13 +447,13 @@ fn recognizable(data: &[u8]) -> bool {
 
 fn examine(
     path: &Path,
-    explicit_file: bool,
+    selected: bool,
     inspect_magic: bool,
-    hashes: &HashMap<&str, &str>,
+    signatures: &FileSignatures<'_>,
     progress: &Progress,
 ) -> io::Result<Option<Detection>> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let targeted = explicit_file || executable_name(&name);
+    let targeted = selected || executable_name(&name);
     if !targeted && !inspect_magic && path.extension().is_some() {
         return Ok(None);
     }
@@ -450,27 +478,34 @@ fn examine(
         let digest = hash_stream(&mut file)?;
         progress.scanned.fetch_add(1, Relaxed);
         progress.limited.fetch_add(1, Relaxed);
-        return Ok(hashes.get(digest.as_str()).map(|family| Detection {
+        return Ok(match_hash(&digest, length, signatures).map(|(confidence, labels)| Detection {
             path: path.into(),
             sha256: digest,
             bytes: length,
-            confidence: Confidence::Known,
-            labels: vec![format!("{family} · ESET")],
+            confidence,
+            labels,
         }));
     }
 
-    let mut bytes = Vec::with_capacity(length as usize);
-    file.take(MAX_RULE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != length {
-        return Err(io::Error::other("El archivo cambió durante la lectura."));
-    }
+    let bytes = read_rule_bytes(file, length)?;
     progress.scanned.fetch_add(1, Relaxed);
     let sha256 = digest(&bytes);
-    let mut finding = classify(&name, &bytes, &sha256, hashes);
-    if finding.is_none() && bytes.starts_with(b"PK\x03\x04") {
-        finding = examine_zip(&bytes, hashes, progress);
+    let mut limited = bytes.starts_with(b"7z\xbc\xaf\x27\x1c") || bytes.starts_with(b"Rar!\x1a\x07");
+    let mut finding = classify(&name, &bytes, &sha256, signatures, &mut limited);
+    if !finding.as_ref().is_some_and(|(confidence, _)| confidence.can_isolate())
+        && bytes.starts_with(b"PK\x03\x04")
+        && let Some((confidence, mut labels)) = examine_zip(&bytes, signatures, progress, &mut limited)
+    {
+        let mut confidence = confidence;
+        if let Some((original_confidence, original_labels)) = finding {
+            if original_confidence == Confidence::Pattern && confidence == Confidence::Review {
+                confidence = Confidence::Pattern;
+            }
+            labels.extend(original_labels);
+        }
+        finding = Some((confidence, labels));
     }
-    if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") || bytes.starts_with(b"Rar!\x1a\x07") {
+    if limited {
         progress.limited.fetch_add(1, Relaxed);
     }
     Ok(finding.map(|(confidence, labels)| Detection {
@@ -482,14 +517,34 @@ fn examine(
     }))
 }
 
+fn match_hash(
+    sha256: &str,
+    size: u64,
+    signatures: &FileSignatures<'_>,
+) -> Option<(Confidence, Vec<String>)> {
+    if let Some(family) = signatures.hashes.get(sha256) {
+        return Some((Confidence::Known, vec![format!("{family} · {}", crate::signatures::source(family))]));
+    }
+    if let Some(family) = signatures.automatic.and_then(|catalog| catalog.label(sha256)) {
+        return Some((Confidence::Imported, vec![format!("{family} · ESET Research (actualización automática)")]));
+    }
+    signatures.imported.label(sha256, size).map(|label| (Confidence::Imported, vec![format!("{label} · base local")]))
+}
+
 fn classify(
     name: &str,
     bytes: &[u8],
     sha256: &str,
-    hashes: &HashMap<&str, &str>,
+    signatures: &FileSignatures<'_>,
+    limited: &mut bool,
 ) -> Option<(Confidence, Vec<String>)> {
-    if let Some(family) = hashes.get(sha256) {
-        return Some((Confidence::Known, vec![format!("{family} · ESET")]));
+    if let Some(finding) = match_hash(sha256, bytes.len() as u64, signatures) {
+        return Some(finding);
+    }
+    let (labels, complete) = rules::matches(bytes, signatures.rules);
+    *limited |= !complete;
+    if !labels.is_empty() {
+        return Some((Confidence::Pattern, labels));
     }
     let markers = signatures::pe_signals(bytes);
     if !markers.is_empty() {
@@ -520,20 +575,22 @@ fn classify(
 
 fn examine_zip(
     bytes: &[u8],
-    hashes: &HashMap<&str, &str>,
+    signatures: &FileSignatures<'_>,
     progress: &Progress,
+    limited: &mut bool,
 ) -> Option<(Confidence, Vec<String>)> {
     let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
         Ok(archive) => archive,
         Err(_) => {
-            progress.limited.fetch_add(1, Relaxed);
+            *limited = true;
             return None;
         }
     };
-    let mut limited = archive.len() > ARCHIVE_COUNT;
+    *limited |= archive.len() > ARCHIVE_COUNT;
     let mut used = 0;
     let mut findings = Vec::new();
     let mut confirmed = false;
+    let mut pattern = false;
     for index in 0..archive.len().min(ARCHIVE_COUNT) {
         if progress.cancelled.load(Relaxed) {
             break;
@@ -541,7 +598,7 @@ fn examine_zip(
         let entry = match archive.by_index(index) {
             Ok(entry) => entry,
             Err(_) => {
-                limited = true;
+                *limited = true;
                 continue;
             }
         };
@@ -553,7 +610,7 @@ fn examine_zip(
             continue;
         }
         if length > ARCHIVE_ENTRY || used + length > ARCHIVE_TOTAL {
-            limited = true;
+            *limited = true;
             continue;
         }
         used += length;
@@ -562,19 +619,17 @@ fn examine_zip(
         if entry.take(length + 1).read_to_end(&mut content).is_err()
             || content.len() as u64 != length
         {
-            limited = true;
+            *limited = true;
             continue;
         }
         if content.starts_with(b"PK\x03\x04") {
-            limited = true;
+            *limited = true;
         }
-        if let Some((confidence, labels)) = classify(&name, &content, &digest(&content), hashes) {
-            confirmed |= confidence != Confidence::Review;
+        if let Some((confidence, labels)) = classify(&name, &content, &digest(&content), signatures, limited) {
+            confirmed |= confidence == Confidence::Known;
+            pattern |= confidence == Confidence::Pattern;
             findings.push(format!("ZIP · {name} · {}", labels.join(", ")));
         }
-    }
-    if limited {
-        progress.limited.fetch_add(1, Relaxed);
     }
     if findings.is_empty() {
         return None;
@@ -583,6 +638,8 @@ fn examine_zip(
     Some((
         if confirmed {
             Confidence::Archive
+        } else if pattern {
+            Confidence::Pattern
         } else {
             Confidence::Review
         },
@@ -592,6 +649,16 @@ fn examine_zip(
 
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(crate) fn read_rule_bytes(mut file: File, length: u64) -> io::Result<Vec<u8>> {
+    debug_assert!(length <= MAX_RULE_BYTES);
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.by_ref().take(length + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(io::Error::other("El archivo cambió durante la lectura."));
+    }
+    Ok(bytes)
 }
 
 pub fn hash_stream(mut source: impl Read) -> io::Result<String> {
@@ -612,9 +679,11 @@ mod tests {
         let digest = digest(exact);
         let hashes = HashMap::from([(digest.as_str(), "Prueba interna")]);
         let progress = Progress::default();
+        let imported = signatures::Imported::default();
+        let signatures = FileSignatures { hashes: &hashes, imported: &imported, rules: None, automatic: None };
         fs::write(&file, exact).unwrap();
         assert_eq!(
-            examine(&file, true, true, &hashes, &progress)
+            examine(&file, true, true, &signatures, &progress)
                 .unwrap()
                 .unwrap()
                 .confidence,
@@ -622,7 +691,7 @@ mod tests {
         );
         fs::write(&file, b"Ordinary test document").unwrap();
         assert!(
-            examine(&file, true, true, &hashes, &progress)
+            examine(&file, true, true, &signatures, &progress)
                 .unwrap()
                 .is_none()
         );
@@ -634,13 +703,30 @@ mod tests {
         let body = b"synthetic data inside a zip";
         let digest = digest(body);
         let hashes = HashMap::from([(digest.as_str(), "Prueba interna")]);
+        let imported = signatures::Imported::default();
+        let signatures = FileSignatures { hashes: &hashes, imported: &imported, rules: None, automatic: None };
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         zip.start_file("fixture.exe", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(body).unwrap();
         let data = zip.finish().unwrap().into_inner();
-        let finding = examine_zip(&data, &hashes, &Progress::default()).unwrap();
+        let finding = examine_zip(&data, &signatures, &Progress::default(), &mut false).unwrap();
         assert_eq!(finding.0, Confidence::Archive);
         assert!(finding.1[0].contains("fixture.exe"));
+    }
+
+    #[test]
+    fn yara_matches_are_reported_without_quarantine_eligibility() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("test.html");
+        let hashes = HashMap::new();
+        let imported = signatures::Imported::default();
+        let signatures = FileSignatures { hashes: &hashes, imported: &imported, rules: None, automatic: None };
+        fs::write(&file, b"<html> Test data: navigator.clipboard.writeText Win + R Ctrl + V").unwrap();
+        let detection = examine(&file, false, false, &signatures, &Progress::default())
+            .unwrap().unwrap();
+        assert_eq!(detection.confidence, Confidence::Pattern);
+        assert!(!detection.confidence.can_isolate());
+        assert!(detection.labels[0].starts_with("YARA incluida"));
     }
 }

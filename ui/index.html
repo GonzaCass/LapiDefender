@@ -31,6 +31,8 @@
       <button class="nav active" data-page="home"><i data-icon="home"></i><span>Inicio</span></button>
       <button class="nav" data-page="results"><i data-icon="list"></i><span>Resultados</span><b class="badge hidden" id="resultsBadge">0</b></button>
       <button class="nav" data-page="system"><i data-icon="prompt"></i><span>Win+R y sistema</span></button>
+      <button class="nav" data-page="repair"><i data-icon="wrench"></i><span>Reparaciones</span></button>
+      <button class="nav" data-page="offline"><i data-icon="rescue"></i><span>Recuperación</span></button>
       <button class="nav" data-page="vault"><i data-icon="box"></i><span>Cuarentena</span><b class="badge hidden" id="vaultBadge">0</b></button>
       <button class="nav alert" data-page="stolen"><i data-icon="alert"></i><span>¿Me robaron?</span></button>
       <div class="nav-spacer"></div>
@@ -113,6 +115,7 @@
         </div>
         <div id="resultsBody" class="hidden">
           <div class="box summary" id="resultsSummary"></div>
+          <div class="box warn-box hidden" id="rulesWarning"></div>
           <div id="resultsList" class="list"></div>
           <div class="actions" id="resultsActions">
             <button class="btn danger" id="btnIsolate">Poner en cuarentena</button>
@@ -129,6 +132,34 @@
         </div>
         <div class="actions left"><button class="btn" id="btnAudit">Revisar el sistema</button></div>
         <div id="auditBody"></div>
+        <div class="box explain">
+          <p><b>Memoria y controladores.</b> Revisa regiones de código en procesos accesibles y archivos de controladores. Los resultados indican señales para investigar.</p>
+          <div class="actions left"><button class="btn ghost" id="btnIntegrity">Revisar memoria y controladores</button></div>
+        </div>
+        <div id="integrityBody"></div>
+      </section>
+
+      <section class="page" id="page-repair">
+        <h1><span class="px-text" data-px="REPARACIONES" data-size="3"></span></h1>
+        <div class="box explain">
+          <p>Revisá las políticas de Chrome, Edge y Brave antes de retirarlas. Conservá las que reconozcas, incluidas las del trabajo. Los cambios se guardan con respaldo.</p>
+          <p>Las entradas de inicio y las tareas se muestran cuando apuntan a un archivo conocido que ya se puso en cuarentena. También se revisan las rutas locales explícitas en PowerShell, Windows Script Host y MSHTA.</p>
+        </div>
+        <div class="actions left"><button class="btn" id="btnRepair">Actualizar lista</button></div>
+        <div id="repairBody"></div>
+      </section>
+
+      <section class="page" id="page-offline">
+        <h1><span class="px-text" data-px="RECUPERACION" data-size="3"></span></h1>
+        <div class="box explain">
+          <p>Desde un Windows de confianza, elegí otra instalación ya montada. LapiDefender revisa controladores, referencias en SYSTEM y archivos temporales.</p>
+          <p>Para revisar el arranque, elegí el volumen EFI montado. Los archivos de arranque y controladores registrados son de solo lectura.</p>
+          <div class="actions left">
+            <button class="btn" data-offline="windows">Elegir Windows montado</button>
+            <button class="btn ghost" data-offline="efi">Elegir volumen EFI</button>
+          </div>
+        </div>
+        <div id="offlineBody" class="list" aria-live="polite"></div>
       </section>
 
       <!-- ============ CUARENTENA ============ -->
@@ -178,16 +209,29 @@
         <h1><span class="px-text" data-px="AJUSTES" data-size="3"></span></h1>
         <div class="box">
           <div class="row"><span>Versión</span><b id="aboutVersion">—</b></div>
-          <div class="row"><span>Firmas SHA-256 (ESET Research)</span><b id="aboutHashes">—</b></div>
+          <div class="row"><span>Firmas SHA-256 activas</span><b id="aboutHashes">—</b></div>
+          <div class="row"><span>Reglas YARA activas</span><b id="activeRules">—</b></div>
+          <div class="row"><span>Definiciones automáticas</span><b id="definitionStatus" aria-live="polite">Cargando…</b></div>
           <div class="row"><span>Permisos</span><b id="aboutAdmin">—</b></div>
+          <label class="row toggle-row"><span>Pedir permisos de administrador al abrir<small>Recomendado: así se revisan carpetas del sistema, tareas de todos los usuarios y eventos de seguridad.</small></span><input type="checkbox" id="adminPromptToggle" /></label>
           <div class="actions left">
             <button class="btn" id="btnUpdate">Buscar actualización</button>
             <button class="btn ghost" data-link="repo">Ver en GitHub</button>
           </div>
           <p class="muted" id="updateStatus"></p>
         </div>
+        <details class="box">
+          <summary>Firmas y reglas propias</summary>
+          <div class="row"><span>Firmas locales</span><b id="importedHashes">—</b></div>
+          <div class="row"><span>Reglas YARA locales</span><b id="localRules">—</b></div>
+          <div class="actions left">
+            <button class="btn ghost" id="btnImportSignatures">Importar firmas .hsb</button>
+            <button class="btn ghost" id="btnImportRules">Importar reglas YARA</button>
+            <button class="btn ghost hidden" id="btnClearRules">Quitar reglas locales</button>
+          </div>
+        </details>
         <div class="box">
-          <p class="muted">LapiDefender usa su propio motor: compara huellas SHA-256 de malware conocido publicadas por ESET Research (licencia BSD), aplica heurísticas propias y revisa la persistencia típica de ClickFix. No reemplaza a un antivirus residente; dejá activado Microsoft Defender.</p>
+          <p class="muted">Las firmas de ESET Research se actualizan automáticamente y las reglas YARA incluidas se cargan al analizar. Si no hay conexión, LapiDefender usa las definiciones que ya tiene.</p>
         </div>
       </section>
     </main>

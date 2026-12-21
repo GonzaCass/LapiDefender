@@ -1,22 +1,137 @@
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 
 const SHA256: &str = include_str!("../assets/signatures/known-sha256.tsv");
+const ESET_CATALOG: &str = include_str!("../assets/signatures/eset-sha256.tsv");
+const BLACKLOTUS: &str = include_str!("../assets/signatures/blacklotus-sha256.txt");
+const CLICKFIX: &str = include_str!("../assets/signatures/clickfix-sha256.tsv");
 pub const ESET_NOTICE: &str = include_str!("../assets/signatures/LICENSE-ESET.txt");
+pub const NOTATIN_NOTICE: &str = include_str!("../assets/LICENSE-NOTATIN.txt");
 pub const HEURISTIC_COUNT: usize = 3;
 
 pub static HASHES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     SHA256
         .lines()
+        .chain(ESET_CATALOG.lines())
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| {
             let (hash, info) = line.split_once('\t')?;
             let (family, _) = info.split_once('\t')?;
             Some((hash, family))
         })
+        .chain(BLACKLOTUS.lines().filter_map(|line| {
+            let hash = line.trim();
+            (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then_some((hash, "Indicador de BlackLotus"))
+        }))
+        .chain(CLICKFIX.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once('\t')))
         .collect()
 });
+
+pub fn source(family: &str) -> &'static str {
+    if family.starts_with("ClickFix (PDF Viewer)") { "Microsoft Threat Intelligence" } else { "ESET Research" }
+}
+
+const HSB_LIMIT: u64 = 24 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct Imported(HashMap<String, (u64, String)>);
+
+impl Imported {
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn label(&self, hash: &str, size: u64) -> Option<&str> {
+        self.0
+            .get(hash)
+            .and_then(|(expected, label)| (*expected == size).then_some(label.as_str()))
+    }
+}
+
+pub(crate) fn import_folder() -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+    Ok(crate::native::known_folder(&FOLDERID_LocalAppData)?.join(r"LapiDefender\Signatures"))
+}
+
+fn read_hsb(path: &Path) -> io::Result<Imported> {
+    let file = crate::scan::open_local_file(path, false)?;
+    if file.metadata()?.len() > HSB_LIMIT {
+        return Err(io::Error::other("La base supera 24 MiB."));
+    }
+    let mut text = String::new();
+    file.take(HSB_LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > HSB_LIMIT {
+        return Err(io::Error::other("La base supera 24 MiB."));
+    }
+    parse_hsb(&text)
+}
+
+fn parse_hsb(text: &str) -> io::Result<Imported> {
+    let mut signatures = HashMap::new();
+    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let hash = fields.next().unwrap_or_default();
+        let size = fields.next().and_then(|value| value.parse::<u64>().ok());
+        let name = fields.next().unwrap_or_default();
+        if hash.len() != 64
+            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !size.is_some_and(|value| value > 0 && value <= crate::scan::MAX_FILE)
+            || name.is_empty()
+            || name.len() > 160
+            || name.chars().any(char::is_control)
+            || fields.next().is_some()
+        {
+            return Err(io::Error::other(format!(
+                "Firma inválida en la línea {}. Se espera SHA-256:tamaño:nombre.",
+                index + 1
+            )));
+        }
+        signatures.insert(
+            hash.to_ascii_lowercase(),
+            (size.unwrap_or_default(), name.into()),
+        );
+    }
+    Ok(Imported(signatures))
+}
+
+pub fn local() -> io::Result<Imported> {
+    match read_hsb(&import_folder()?.join("local.hsb")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Imported::default()),
+        result => result,
+    }
+}
+
+pub fn import_hsb(path: &Path) -> io::Result<usize> {
+    if !crate::native::on_local_drive(path) {
+        return Err(io::Error::other("Elegí un archivo en una unidad local."));
+    }
+    let parsed = read_hsb(path)?;
+    if parsed.count() == 0 {
+        return Err(io::Error::other("La base no contiene firmas."));
+    }
+    let folder = import_folder()?;
+    crate::quarantine::initialize_root(&folder)?;
+    let mut staging = tempfile::NamedTempFile::new_in(&folder)?;
+    for (hash, (size, name)) in &parsed.0 {
+        writeln!(staging, "{hash}:{size}:{name}")?;
+    }
+    staging.as_file().sync_all()?;
+    staging
+        .persist(folder.join("local.hsb"))
+        .map_err(|error| error.error)?;
+    Ok(parsed.count())
+}
 
 const INDICATORS: &[&str] = &[
     "Login Data",
@@ -101,8 +216,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imports_sized_sha256_only() {
+        let hash = "a".repeat(64);
+        let parsed = parse_hsb(&format!("# fixture\n{hash}:3:Fixture")).unwrap();
+        assert_eq!(parsed.label(&hash, 3), Some("Fixture"));
+        assert_eq!(parsed.label(&hash, 4), None);
+        assert!(parse_hsb(&format!("{hash}:*:Fixture")).is_err());
+        assert!(parse_hsb("abcd:3:Fixture").is_err());
+    }
+
+    #[test]
     fn bundled_hashes_cover_multiple_families() {
-        assert_eq!(HASHES.len(), 1351);
+        assert_eq!(HASHES.len(), 5025);
         assert!(HASHES.values().any(|value| *value == "Lumma Stealer"));
         assert!(HASHES.values().any(|value| *value == "HotPage (adware)"));
         assert!(

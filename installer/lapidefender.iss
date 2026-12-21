@@ -2,7 +2,7 @@
 ; %LOCALAPPDATA%\Programs\LapiDefender, sin pedir permisos de administrador.
 
 #define MyAppName "LapiDefender"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "GonzaCass"
 #define MyAppURL "https://github.com/GonzaCass/LapiDefender"
 #define MyAppExeName "LapiDefender.exe"
@@ -47,6 +47,9 @@ Source: "..\target\release\LapiDefender.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\signatures\LICENSE-ESET.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\LICENSE-NOTATIN.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\LICENSE-BOREAL.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\LICENSE-UREQ.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

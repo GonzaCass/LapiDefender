@@ -52,7 +52,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn new(name: &'static str) -> Self {
+    pub(crate) fn new(name: &'static str) -> Self {
         Self {
             name,
             status: String::new(),
@@ -61,13 +61,13 @@ impl Source {
         }
     }
 
-    fn unavailable(mut self, message: impl Into<String>) -> Self {
+    pub(crate) fn unavailable(mut self, message: impl Into<String>) -> Self {
         self.status = message.into();
         self.complete = false;
         self
     }
 
-    fn add(&mut self, level: Level, reference: String, signals: Vec<String>) {
+    pub(crate) fn add(&mut self, level: Level, reference: String, signals: Vec<String>) {
         if !signals.is_empty() {
             self.findings.push(Finding {
                 level,
@@ -415,15 +415,12 @@ fn task_signals(xml: &str) -> Vec<String> {
 
 fn tasks() -> Source {
     let mut result = Source::new("Tareas programadas");
-    let apartment = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if apartment.is_err() {
-        return result.unavailable("No se pudo abrir el servicio de tareas de Windows");
-    }
-    // The worker owns this apartment and releases every COM interface before uninitializing it.
-    let collected = unsafe { collect_tasks(&mut result) };
-    unsafe { CoUninitialize() };
-    match collected {
-        Ok((total, failures)) => {
+    match registered_tasks() {
+        Ok((tasks, failures)) => {
+            let total = tasks.len();
+            for (path, xml) in tasks {
+                result.add(Level::Review, safe_label(&path), task_signals(&xml));
+            }
             result.complete = failures == 0;
             result.status = format!("{total} tareas habilitadas · {failures} errores de lectura");
             result
@@ -432,13 +429,32 @@ fn tasks() -> Source {
     }
 }
 
-unsafe fn collect_tasks(result: &mut Source) -> windows::core::Result<(usize, usize)> {
+struct TaskApartment;
+impl Drop for TaskApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+pub(crate) fn with_task_service<T>(
+    work: impl FnOnce(&ITaskService) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
     unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _apartment = TaskApartment;
         let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
         let empty = VARIANT::default();
         service.Connect(&empty, &empty, &empty, &empty)?;
+        work(&service)
+    }
+}
+
+type TaskInventory = (Vec<(String, String)>, usize);
+
+pub(crate) fn registered_tasks() -> windows::core::Result<TaskInventory> {
+    with_task_service(|service| unsafe {
         let mut pending: Vec<ITaskFolder> = vec![service.GetFolder(&BSTR::from(r"\"))?];
-        let (mut total, mut failures) = (0, 0);
+        let (mut records, mut failures) = (Vec::new(), 0);
         while let Some(folder) = pending.pop() {
             match folder
                 .GetFolders(0)
@@ -469,12 +485,7 @@ unsafe fn collect_tasks(result: &mut Source) -> windows::core::Result<(usize, us
                         });
                         match data {
                             Ok(Some((path, xml))) => {
-                                total += 1;
-                                result.add(
-                                    Level::Review,
-                                    safe_label(&path.to_string()),
-                                    task_signals(&xml.to_string()),
-                                );
+                                records.push((path.to_string(), xml.to_string()));
                             }
                             Ok(None) => {}
                             Err(_) => failures += 1,
@@ -484,8 +495,8 @@ unsafe fn collect_tasks(result: &mut Source) -> windows::core::Result<(usize, us
                 Err(_) => failures += 1,
             }
         }
-        Ok((total, failures))
-    }
+        Ok((records, failures))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -493,6 +504,7 @@ enum EventKind {
     Defender,
     Process,
     Script,
+    DriverIntegrity,
 }
 
 #[derive(Clone, Copy)]
@@ -535,6 +547,15 @@ const EVENT_LOGS: [Log; 5] = [
         kind: EventKind::Script,
     },
 ];
+
+pub(crate) fn driver_events() -> Source {
+    events(Log {
+        name: "Integridad de código de Windows",
+        path: "Microsoft-Windows-CodeIntegrity/Operational",
+        ids: &[3023, 3036, 3076, 3077],
+        kind: EventKind::DriverIntegrity,
+    })
+}
 
 fn events(log: Log) -> Source {
     let mut result = Source::new(log.name);
@@ -652,6 +673,22 @@ fn parse_event(xml: &str, kind: EventKind) -> Result<Option<Finding>, ()> {
             (Level::Review, detected)
         }
         EventKind::Script => (Level::Review, signals(field("ScriptBlockText"), false)),
+        EventKind::DriverIntegrity => {
+            let path = ["FileNameBuffer", "FileName", "ImageName", "DriverName"]
+                .iter().find_map(|name| {
+                    let value = field(name);
+                    (!value.is_empty()).then_some(value)
+                }).ok_or(())?;
+            let filename = path.rsplit(['\\', '/']).next().unwrap_or_default();
+            if !filename.to_ascii_lowercase().ends_with(".sys") { return Ok(None); }
+            let (level, detail) = match event_id {
+                3077 => (Level::Action, "Windows bloqueó este controlador por política"),
+                3076 => (Level::Info, "La política habría bloqueado este controlador"),
+                3036 => (Level::Review, "Windows registró la revocación del certificado"),
+                _ => (Level::Review, "El controlador no cumplió los requisitos de App Control"),
+            };
+            (level, vec![format!("{detail} · {}", safe_label(filename))])
+        }
     };
     if signals.is_empty() {
         return Ok(None);
@@ -675,6 +712,16 @@ fn parse_event(xml: &str, kind: EventKind) -> Result<Option<Finding>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_integrity_reports_driver_names_without_full_paths() {
+        let xml = r#"<Event><System><EventID>3077</EventID><EventRecordID>42</EventRecordID></System><EventData><Data Name="FileNameBuffer">C:\private\sample.sys</Data></EventData></Event>"#;
+        let item = parse_event(xml, EventKind::DriverIntegrity).unwrap().unwrap();
+        assert_eq!(item.level, Level::Action);
+        assert!(item.signals[0].contains("sample.sys"));
+        assert!(!item.signals[0].contains("private"));
+        assert!(parse_event(&xml.replace("sample.sys", "sample.exe"), EventKind::DriverIntegrity).unwrap().is_none());
+    }
 
     #[test]
     fn clickfix_requires_context() {

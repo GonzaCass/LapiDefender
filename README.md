@@ -1,55 +1,97 @@
 # LapiDefender
 
-Limpiador de malware portable para Windows, con interfaz retro de 8 bits. Está pensado sobre todo para la trampa **ClickFix**: una página falsa (captcha, «verificá que sos humano», error de Chrome) te pide apretar <kbd>Win</kbd> + <kbd>R</kbd>, pegar un comando y darle Enter. Ese comando baja un programa que roba contraseñas, cookies y sesiones abiertas.
+<p align="center">
+  <img src="docs/icon.png" alt="LapiDefender Icon" width="88" />
+</p>
 
-## Qué hace
+<p align="center">
+  <strong>English</strong> · <a href="README.es.md">Español</a>
+</p>
 
-- **Análisis rápido:** revisa Descargas, Escritorio, las carpetas de inicio, AppData, ProgramData, Temp y los ejecutables de los programas abiertos. Tarda un par de minutos.
-- **Discos completos** o **una carpeta o archivo** puntual, por ejemplo un pendrive.
-- **Resumen antes de mover nada:** cada hallazgo muestra qué es, dónde está y por qué se marcó. Solo se aíslan los archivos que confirmás.
-- **Cuarentena reversible:** los archivos se guardan como datos inertes en `%LOCALAPPDATA%\LapiDefender\Quarantine` y se pueden restaurar.
-- **Revisión de Win+R y del sistema (solo lectura):**
-  - el historial de Win+R;
-  - las entradas Run y RunOnce;
-  - las tareas programadas;
-  - las políticas forzadas de Chrome, Edge y Brave;
-  - los eventos de Defender y de PowerShell.
+**LapiDefender** is a Windows malware cleaner written in **Rust**, with an 8-bit retro interface. It is built mainly against the **ClickFix** trick. A fake page (captcha, "verify you are human", Chrome error) asks you to press <kbd>Win</kbd> + <kbd>R</kbd>, paste a command and hit Enter. That command downloads a stealer that takes saved passwords, cookies and open sessions.
 
-  Marca comandos codificados, descargas que se ejecutan en el acto, intérpretes ocultos y scripts en carpetas temporales.
-- **Guía «¿Me robaron?»:** los pasos para hacer desde otro dispositivo, con accesos directos a las páginas de sesiones de cada servicio. Por ejemplo: cambiar la contraseña del mail, cerrar todas las sesiones, activar la verificación en dos pasos y avisar al banco.
-- **Actualizaciones automáticas** desde GitHub Releases.
+The interface is in Spanish.
 
-## Cobertura
+![LapiDefender](docs/screenshot.png)
 
-La base incluye **1.351 huellas SHA-256** de malware conocido publicadas por [ESET Research](https://github.com/eset/malware-ioc), con licencia BSD (archivo `assets/signatures/LICENSE-ESET.txt`). Incluye familias como Lumma, RedLine, StealC, Emotet y RansomHub.
+## Features
 
-Además del motor de firmas tiene heurísticas propias para ejecutables y scripts. Lo que no es una coincidencia exacta queda como «para revisar» y no se aísla automáticamente.
+- **Quick, full-drive or folder scans:**
+  - The quick scan checks Downloads, Desktop, startup folders, AppData, ProgramData, Temp and the executables of running programs.
+  - You can also scan every fixed drive, or a single file or folder such as a USB stick.
+- **Summary before anything moves:** every finding shows what it is, where it is and why it was flagged. Only the files you confirm are isolated.
+- **Reversible quarantine:** files are stored as inert data in `%LOCALAPPDATA%\LapiDefender\Quarantine` and can be restored to their original location.
+- **Win+R and system review (read-only):**
+  - Checks the Win+R history, Run and RunOnce entries, scheduled tasks, forced Chrome, Edge and Brave policies, and Defender and PowerShell events.
+  - Flags encoded commands, download-and-run one-liners, hidden interpreters and scripts in temporary folders.
+- **Memory and drivers:**
+  - Shows private code regions in accessible processes, drivers registered in user-writable locations, and code-integrity events.
+  - Notices that also appear in legitimate apps are grouped separately.
+- **Repairs with backup:**
+  - Removes forced homepages, search engines, proxies and extensions from Chrome, Edge and Brave.
+  - Disables startup entries and tasks that launch a file already in quarantine.
+  - Every change asks for confirmation, is saved in `%LOCALAPPDATA%\LapiDefender\Repairs` and can be undone.
+- **Recovery:**
+  - From a trusted Windows, inspects another mounted installation (drivers, Temp and the SYSTEM registry hive) or an EFI partition.
+  - The running Windows volume stays protected.
+- **"¿Me robaron?" guide (Was I robbed?):**
+  - Lists the steps to take from another device: change your email password, sign out of every session, turn on two-step verification and contact your bank.
+  - Has shortcuts to the session pages of Google, Microsoft, Instagram, Facebook, Steam and Discord.
+- **Automatic definitions:**
+  - On startup it checks the ESET Research SHA-256 catalog and keeps the last valid copy. Without a connection it scans with the bundled database.
+  - Custom `.hsb` signatures and YARA rules can be added from **Ajustes** (Settings).
+- **Automatic updates:** checks GitHub Releases on startup and, in one click, installs the update silently; LapiDefender reopens by itself.
 
-LapiDefender **no reemplaza a un antivirus residente**: dejá activado Microsoft Defender.
+![Was I robbed? guide](docs/screenshot-guide.png)
 
-## Descargar
+## Coverage
 
-Desde [Releases](https://github.com/GonzaCass/LapiDefender/releases/latest):
+- **Bundled database:** 5,025 SHA-256 hashes and two YARA rules.
+- **Families covered:** Lumma, RedLine, StealC, Emotet and RansomHub, plus BlackLotus indicators and a ClickFix campaign that uses a fake browser extension. Sources: [ESET Research](https://github.com/eset/malware-ioc) and [Microsoft Threat Intelligence](https://www.microsoft.com/en-us/security/blog/2026/12/08/clickfix-campaign-targets-crypto-users-with-ai-coding-agent/).
+- **YARA rules:** run by the open-source [Boreal](https://github.com/vthib/boreal) engine.
+- **Built-in heuristics:** flag suspicious executables and scripts. Anything that is not an exact match is marked "para revisar" (to review), is never isolated automatically, and a validly signed executable is never flagged by heuristics alone.
 
-- `LapiDefender-Setup-1.0.0.exe`: se instala para tu usuario en `%LOCALAPPDATA%\Programs\LapiDefender`, sin pedir administrador.
-- `LapiDefender-1.0.0-portable-windows-x64.exe`: no requiere instalación.
+LapiDefender **does not replace a real-time antivirus**: keep Microsoft Defender turned on.
 
-Para revisar las carpetas del sistema, usá **Reiniciar como admin** desde la app.
+## Download
 
-## Línea de comandos
+Download from [Releases](https://github.com/GonzaCass/LapiDefender/releases/latest):
 
-Con la salida redirigida, el ejecutable también funciona como herramienta de solo lectura:
+- `LapiDefender-Setup-1.4.0.exe`: installs per user into `%LOCALAPPDATA%\Programs\LapiDefender` and uninstalls from Windows Settings.
+- `LapiDefender-1.4.0-portable-windows-x64.exe`: no installation needed.
 
-~~~powershell
-LapiDefender.exe analizar [ruta]      # JSON con los hallazgos
-LapiDefender.exe analizar --completo  # discos fijos
-LapiDefender.exe diagnostico --json   # revisión del sistema
-~~~
+**Requirements:** Windows 10 / 11 (x64) with WebView2, which comes pre-installed on Windows.
 
-## Compilar
+**Administrator rights:**
+- On launch, LapiDefender shows the Windows prompt to run as administrator, so it can check system folders, all users' scheduled tasks and security events.
+- If you cancel the prompt, it keeps running as a standard user.
+- The prompt can be turned off in **Ajustes** (Settings).
 
-~~~powershell
-cargo test --release
-cargo build --release
+## Command line
+
+With output redirected, the executable works as a read-only tool and never asks for elevation:
+
+```powershell
+LapiDefender.exe analizar [path]      # JSON with findings
+LapiDefender.exe analizar --completo  # all fixed drives
+LapiDefender.exe diagnostico --json   # system review
+LapiDefender.exe integridad           # memory, drivers and code-integrity events
+LapiDefender.exe recuperacion E:\     # another mounted Windows installation
+LapiDefender.exe recuperacion-efi S:\ # a mounted EFI partition
+```
+
+## Build from source
+
+```powershell
+cargo test --release --locked
+cargo build --release --locked
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\lapidefender.iss
-~~~
+```
+
+The executable is written to `target/release/LapiDefender.exe`.
+
+## Licenses
+
+- **LapiDefender:** [MIT](LICENSE).
+- **ESET Research hashes:** BSD license ([assets/signatures/LICENSE-ESET.txt](assets/signatures/LICENSE-ESET.txt)).
+- **Third-party components:** [Boreal](assets/LICENSE-BOREAL.txt), [Notatin](assets/LICENSE-NOTATIN.txt) and [ureq](assets/LICENSE-UREQ.txt).
