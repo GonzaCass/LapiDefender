@@ -47,6 +47,8 @@
   - En **Ajustes** podés sumar firmas `.hsb` y reglas YARA propias.
 - **Actualizaciones automáticas:** busca versiones nuevas en GitHub Releases al abrir y, con un clic, instala la actualización y se vuelve a abrir solo.
 
+![Antes y después: qué cambió en el sistema](docs/screenshot-changes.png)
+
 ![Guía «¿Me robaron?»](docs/screenshot-guide.png)
 
 ## Cobertura

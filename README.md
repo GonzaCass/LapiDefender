@@ -49,6 +49,8 @@ The interface is in Spanish.
   - Custom `.hsb` signatures and YARA rules can be added from **Ajustes** (Settings).
 - **Automatic updates:** checks GitHub Releases on startup and, in one click, installs the update silently; LapiDefender reopens by itself.
 
+![Before and after: what changed in the system](docs/screenshot-changes.png)
+
 ![Was I robbed? guide](docs/screenshot-guide.png)
 
 ## Coverage
