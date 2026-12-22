@@ -24,15 +24,20 @@ The interface is in Spanish.
 - **Summary before anything moves:** every finding shows what it is, where it is and why it was flagged. Only the files you confirm are isolated.
 - **Reversible quarantine:** files are stored as inert data in `%LOCALAPPDATA%\LapiDefender\Quarantine` and can be restored to their original location.
 - **Win+R and system review (read-only):**
-  - Checks the Win+R history, Run and RunOnce entries, scheduled tasks, forced Chrome, Edge and Brave policies, and Defender and PowerShell events.
+  - Checks the Win+R history, Run and RunOnce entries, the Startup folder, services, scheduled tasks, hidden autostarts (Winlogon, debuggers and WMI), forced Chrome, Edge and Brave policies, and Defender and PowerShell events.
+  - Warns when Defender is off or has exclusions, and when the `hosts` file blocks security sites.
   - Flags encoded commands, download-and-run one-liners, hidden interpreters and scripts in temporary folders.
+- **Before and after ("Antes y después"):**
+  - Saves a snapshot of the system the first time you open it, and you can take more. Comparing shows what was added, what changed and what is gone.
+  - Compares startup programs, tasks, services, drivers, installed programs, Chrome, Edge and Brave extensions and policies, proxy, DNS, `hosts` and Windows protection.
+  - Snapshots are plain text stored in `%LOCALAPPDATA%\LapiDefender\Snapshots`. If the PC was already infected when one was taken, that does not show up as a change.
 - **Memory and drivers:**
   - Shows private code regions in accessible processes, drivers registered in user-writable locations, and code-integrity events.
   - Notices that also appear in legitimate apps are grouped separately.
 - **Repairs with backup:**
   - Removes forced homepages, search engines, proxies and extensions from Chrome, Edge and Brave.
-  - Disables startup entries and tasks that launch a file already in quarantine.
-  - Every change asks for confirmation, is saved in `%LOCALAPPDATA%\LapiDefender\Repairs` and can be undone.
+  - Disables startup entries, tasks and services that launch a quarantined file or a suspicious command, and restores the normal Windows desktop startup.
+  - Every change asks for confirmation, keeps a backup and can be undone. System-wide ones require administrator rights.
 - **Recovery:**
   - From a trusted Windows, inspects another mounted installation (drivers, Temp and the SYSTEM registry hive) or an EFI partition.
   - The running Windows volume stays protected.
@@ -48,7 +53,7 @@ The interface is in Spanish.
 
 ## Coverage
 
-- **Bundled database:** 5,025 SHA-256 hashes and two YARA rules.
+- **Bundled database:** 5,026 SHA-256 hashes and two YARA rules.
 - **Families covered:** Lumma, RedLine, StealC, Emotet and RansomHub, plus BlackLotus indicators and a ClickFix campaign that uses a fake browser extension. Sources: [ESET Research](https://github.com/eset/malware-ioc) and [Microsoft Threat Intelligence](https://www.microsoft.com/en-us/security/blog/2026/12/08/clickfix-campaign-targets-crypto-users-with-ai-coding-agent/).
 - **YARA rules:** run by the open-source [Boreal](https://github.com/vthib/boreal) engine.
 - **Built-in heuristics:** flag suspicious executables and scripts. Anything that is not an exact match is marked "para revisar" (to review), is never isolated automatically, and a validly signed executable is never flagged by heuristics alone.
@@ -59,8 +64,8 @@ LapiDefender **does not replace a real-time antivirus**: keep Microsoft Defender
 
 Download from [Releases](https://github.com/GonzaCass/LapiDefender/releases/latest):
 
-- `LapiDefender-Setup-1.5.0.exe`: installs per user into `%LOCALAPPDATA%\Programs\LapiDefender` and uninstalls from Windows Settings.
-- `LapiDefender-1.5.0-portable-windows-x64.exe`: no installation needed.
+- `LapiDefender-Setup-1.6.0.exe`: installs per user into `%LOCALAPPDATA%\Programs\LapiDefender` and uninstalls from Windows Settings.
+- `LapiDefender-1.6.0-portable-windows-x64.exe`: no installation needed.
 
 **Requirements:** Windows 10 / 11 (x64) with WebView2, which comes pre-installed on Windows.
 
@@ -71,12 +76,15 @@ Download from [Releases](https://github.com/GonzaCass/LapiDefender/releases/late
 
 ## Command line
 
-With output redirected, the executable works as a read-only tool and never asks for elevation:
+With output redirected, the executable works as a console tool: it does not modify the system or ask for elevation.
 
 ```powershell
 LapiDefender.exe analizar [path]      # JSON with findings
 LapiDefender.exe analizar --completo  # all fixed drives
 LapiDefender.exe diagnostico --json   # system review
+LapiDefender.exe reparaciones         # what can be repaired, without changing anything
+LapiDefender.exe foto                 # save how the system looks now
+LapiDefender.exe cambios              # compare the system with the last snapshot
 LapiDefender.exe integridad           # memory, drivers and code-integrity events
 LapiDefender.exe recuperacion E:\     # another mounted Windows installation
 LapiDefender.exe recuperacion-efi S:\ # a mounted EFI partition
@@ -89,6 +97,8 @@ cargo test --release --locked
 cargo build --release --locked
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\lapidefender.iss
 ```
+
+The interface is built with React and Tailwind in `web/`. Its output is committed in `ui/app`, so you only need Node to change it: run `npm install` and `npm run build` inside `web/`, then `cargo build`.
 
 The executable is written to `target/release/LapiDefender.exe`.
 

@@ -19,12 +19,13 @@ use wry::{WebViewBuilder, http};
 use crate::{
     audit, definitions, icon_grid, integrity, native, offline, quarantine, repair, rules,
     scan::{self, Detection, Progress, Target},
-    shellmenu, signatures, updater, virustotal,
+    shellmenu, signatures, snapshot, updater, virustotal,
 };
 
-const INDEX: &str = include_str!("../ui/index.html");
-const STYLE: &str = include_str!("../ui/style.css");
-const SCRIPT: &str = include_str!("../ui/app.js");
+// Interfaz React + Tailwind ya compilada. El código fuente está en web/ (npm run build).
+const INDEX: &str = include_str!("../ui/app/index.html");
+const STYLE: &str = include_str!("../ui/app/app.css");
+const SCRIPT: &str = include_str!("../ui/app/app.js");
 
 /// Páginas que la guía de "me robaron la cuenta" puede abrir. Solo estas, nunca una URL arbitraria.
 const LINKS: &[(&str, &str)] = &[
@@ -65,6 +66,11 @@ enum Command {
     OfflineInspect { mode: String, path: PathBuf },
     OfflineIsolate { id: uuid::Uuid },
     RepairList,
+    SnapshotList,
+    SnapshotTake,
+    SnapshotFirst,
+    SnapshotCompare { id: uuid::Uuid },
+    SnapshotDelete { id: uuid::Uuid },
     ApplyRepair { id: uuid::Uuid },
     UndoRepair { id: uuid::Uuid },
     ImportSignatures,
@@ -310,6 +316,14 @@ fn dispatch(command: Command, proxy: &EventLoopProxy<UserEvent>) -> Result<Value
             offline::isolate(&approval).map_err(|error| error.to_string())?;
             Ok(json!({ "isolated": true }))
         }
+        Command::SnapshotList => Ok(json!(snapshot::list().map_err(|e| e.to_string())?)),
+        Command::SnapshotTake => Ok(json!(snapshot::take().map_err(|e| e.to_string())?)),
+        Command::SnapshotFirst => Ok(json!(snapshot::take_first().map_err(|e| e.to_string())?)),
+        Command::SnapshotCompare { id } => Ok(json!(snapshot::compare(id).map_err(|e| e.to_string())?)),
+        Command::SnapshotDelete { id } => {
+            snapshot::delete(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "deleted": true }))
+        }
         Command::RepairList => {
             let choices = repair::options().map_err(|e| e.to_string())?;
             let backups = repair::backups().map_err(|e| e.to_string())?;
@@ -453,22 +467,31 @@ pub fn run() -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let (rgba, size) = icon_grid::icon_rgba(4);
+    // En pantallas chicas la ventana se salía y la barra de tareas tapaba los botones de abajo.
+    let screen = event_loop.primary_monitor().map(|m| m.size().to_logical::<f64>(m.scale_factor())).unwrap_or(LogicalSize::new(1920.0, 1080.0));
+    let (width, height) = (1180f64.min(screen.width - 40.0), 780f64.min(screen.height - 120.0));
     let window = WindowBuilder::new()
         .with_title("LapiDefender")
-        .with_inner_size(LogicalSize::new(1180.0, 780.0))
+        .with_inner_size(LogicalSize::new(width, height))
         .with_min_inner_size(LogicalSize::new(900.0, 620.0))
         .with_window_icon(Icon::from_rgba(rgba, size, size).ok())
         .with_decorations(false)
         .with_theme(Some(tao::window::Theme::Dark))
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
+    // El tamaño real incluye el borde invisible de Windows, así que se centra después de crearla.
+    let outer = window.outer_size().to_logical::<f64>(window.scale_factor());
+    window.set_outer_position(tao::dpi::LogicalPosition::new(
+        ((screen.width - outer.width) / 2.0).max(0.0),
+        ((screen.height - 48.0 - outer.height) / 2.0).max(0.0),
+    ));
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((12, 10, 26, 255))
         .with_custom_protocol("lapidefender".into(), |_id, request| {
             let (mime, body) = match request.uri().path() {
-                "/style.css" => ("text/css; charset=utf-8", STYLE),
+                "/app.css" => ("text/css; charset=utf-8", STYLE),
                 "/app.js" => ("application/javascript; charset=utf-8", SCRIPT),
                 _ => ("text/html; charset=utf-8", INDEX),
             };

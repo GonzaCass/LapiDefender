@@ -571,7 +571,17 @@ fn classify(
             }
         }
     }
-    None
+    disguised(name).then(|| (Confidence::Review, vec!["Programa con doble extensión, simula ser un documento".into()]))
+}
+
+/// `factura.pdf.exe` se ve como `factura.pdf` porque Windows oculta la última extensión.
+fn disguised(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let mut parts = name.rsplit('.');
+    let (last, previous) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default().trim_end());
+    parts.next().is_some()
+        && matches!(last, "exe" | "scr" | "com" | "pif" | "bat" | "cmd" | "vbs" | "js" | "hta")
+        && matches!(previous, "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "jpg" | "jpeg" | "png" | "mp3" | "mp4")
 }
 
 fn examine_zip(
@@ -696,6 +706,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn double_extensions_are_only_reported_on_programs() {
+        assert!(disguised("Factura.PDF.exe") && disguised("foto.jpg   .scr"));
+        assert!(!disguised("factura.pdf") && !disguised("setup.exe") && !disguised("pdf.exe") && !disguised("manual.pdf.lnk"));
     }
 
     #[test]

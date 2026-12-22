@@ -7,12 +7,14 @@ mod icon_grid;
 mod integrity;
 mod native;
 mod offline;
+mod persistence;
 mod quarantine;
 mod repair;
 mod rules;
 mod scan;
 mod shellmenu;
 mod signatures;
+mod snapshot;
 mod updater;
 mod virustotal;
 
@@ -68,6 +70,9 @@ fn command(args: &[std::ffi::OsString]) -> Result<String, String> {
         [command] if command == "diagnostico" => serde_json::to_string_pretty(&audit::run()),
         [command, style] if command == "diagnostico" && style == "--json" =>
             serde_json::to_string_pretty(&audit::run()),
+        [command] if command == "reparaciones" => serde_json::to_string_pretty(&repair::options().map_err(|error| error.to_string())?),
+        [command] if command == "foto" => serde_json::to_string_pretty(&snapshot::take().map_err(|error| error.to_string())?),
+        [command] if command == "cambios" => serde_json::to_string_pretty(&snapshot::compare_latest().map_err(|error| error.to_string())?),
         [command] if command == "integridad" => serde_json::to_string_pretty(&integrity::run()),
         [command, path] if command == "recuperacion" || command == "recuperacion-efi" => {
             let mode = if command == "recuperacion" { offline::Mode::Windows } else { offline::Mode::Efi };
@@ -92,7 +97,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<String, String> {
             }))
         }
         [command] if command == "licencias" => return Ok(format!("{}\n\nNotatin\n{}\n\nBoreal\n{}\n\nureq\n{}", signatures::ESET_NOTICE, signatures::NOTATIN_NOTICE, rules::NOTICE, definitions::HTTP_NOTICE)),
-        [command] if command == "--help" || command == "-h" => return Ok("LapiDefender\n  Sin argumentos            Abrir la interfaz\n  analizar [ruta]           Analizar desde Rust y devolver JSON\n  analizar --completo       Analizar discos fijos\n  diagnostico --json        Revisar persistencia y registros\n  integridad                Revisar memoria y controladores\n  recuperacion <ruta>       Revisar otra instalación de Windows\n  recuperacion-efi <ruta>   Revisar un volumen EFI montado\n  firmas                    Ver las firmas locales\n  licencias                 Ver avisos de terceros".into()),
+        [command] if command == "--help" || command == "-h" => return Ok("LapiDefender\n  Sin argumentos            Abrir la interfaz\n  analizar [ruta]           Analizar desde Rust y devolver JSON\n  analizar --completo       Analizar discos fijos\n  diagnostico --json        Revisar persistencia y registros\n  reparaciones              Ver qué se puede reparar, sin cambiar nada\n  foto                      Guardar cómo está el sistema ahora\n  cambios                   Comparar el sistema con la última foto\n  integridad                Revisar memoria y controladores\n  recuperacion <ruta>       Revisar otra instalación de Windows\n  recuperacion-efi <ruta>   Revisar un volumen EFI montado\n  firmas                    Ver las firmas locales\n  licencias                 Ver avisos de terceros".into()),
         _ => return Err("Argumento inválido. Usá --help.".into()),
     };
     json.map_err(|error| error.to_string())

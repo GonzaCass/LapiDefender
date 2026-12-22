@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use windows::{Win32::Foundation::VARIANT_BOOL, core::BSTR};
 use windows_sys::Win32::{
-    System::Environment::ExpandEnvironmentStringsW, UI::Shell::FOLDERID_LocalAppData,
+    System::Environment::ExpandEnvironmentStringsW,
+    UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramFiles},
 };
 use winreg::{
     RegKey, RegValue,
@@ -20,8 +21,8 @@ use winreg::{
 };
 
 use crate::{
-    audit::safe_label,
-    native, quarantine,
+    audit::{self, safe_label},
+    native, persistence, quarantine,
     scan::{self, Confidence},
     signatures,
 };
@@ -30,6 +31,11 @@ const STARTUP: [&str; 2] = [
     r"Software\Microsoft\Windows\CurrentVersion\Run",
     r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
 ];
+const STARTUP_32: [&str; 2] = [
+    r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+    r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+];
+use persistence::STARTUP_FOLDER;
 const INTERNET: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 const BROWSERS: [(&str, &str, &str); 3] = [
     (
@@ -67,6 +73,7 @@ enum SavedValue {
     Text(Vec<u8>),
     Expand(Vec<u8>),
     Dword(Vec<u8>),
+    Binary(Vec<u8>),
 }
 
 impl SavedValue {
@@ -78,6 +85,7 @@ impl SavedValue {
             REG_SZ => Some(Self::Text(value.bytes)),
             REG_EXPAND_SZ => Some(Self::Expand(value.bytes)),
             REG_DWORD => Some(Self::Dword(value.bytes)),
+            REG_BINARY => Some(Self::Binary(value.bytes)),
             _ => None,
         }
     }
@@ -87,6 +95,7 @@ impl SavedValue {
             Self::Text(bytes) => (REG_SZ, bytes),
             Self::Expand(bytes) => (REG_EXPAND_SZ, bytes),
             Self::Dword(bytes) => (REG_DWORD, bytes),
+            Self::Binary(bytes) => (REG_BINARY, bytes),
         };
         RegValue {
             vtype,
@@ -101,6 +110,9 @@ impl SavedValue {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Patch {
+    /// Entrada de todo el equipo (HKLM). Requiere permisos de administrador.
+    #[serde(default)]
+    machine: bool,
     key: String,
     name: String,
     before: Option<SavedValue>,
@@ -156,6 +168,45 @@ impl Patch {
                 return false;
             }
         }
+        if self.key == STARTUP_FOLDER {
+            // Solo apagar: el primer byte par significa habilitado.
+            return !self.name.is_empty()
+                && !self.name.contains(['\\', '/'])
+                && !matches!(&self.before, Some(SavedValue::Binary(old)) if old.first().is_some_and(|flag| flag & 1 == 1))
+                && matches!(&self.before, None | Some(SavedValue::Binary(_)))
+                && matches!(&self.after, Some(SavedValue::Binary(new)) if new.len() == 12 && new[0] == 3);
+        }
+        if self.key == persistence::WINLOGON {
+            return if self.machine {
+                self.name == "Shell"
+                    && self.before.is_some()
+                    && self.after == Some(text_value("explorer.exe"))
+            } else {
+                matches!(self.name.as_str(), "Shell" | "Userinit") && self.before.is_some() && self.after.is_none()
+            };
+        }
+        if self.machine {
+            let child = |root: &str| {
+                self.key
+                    .strip_prefix(root)
+                    .and_then(|rest| rest.strip_prefix('\\'))
+                    .is_some_and(|name| !name.is_empty() && !name.contains('\\'))
+            };
+            if child(persistence::SERVICES) {
+                return self.name == "Start"
+                    && matches!(&self.before, Some(SavedValue::Dword(old)) if matches!(old.as_slice(), [2 | 3, 0, 0, 0]))
+                    && self.after == Some(SavedValue::Dword(4u32.to_le_bytes().to_vec()));
+            }
+            if self.name == "Debugger" && persistence::DEBUGGERS.into_iter().any(child) {
+                return self.before.is_some() && self.after.is_none();
+            }
+            if STARTUP_32.contains(&self.key.as_str()) {
+                return self.before.is_some() && self.after.is_none();
+            }
+            if self.key == INTERNET {
+                return false;
+            }
+        }
         if self.key == INTERNET {
             return match self.name.as_str() {
                 "ProxyEnable" => {
@@ -194,7 +245,15 @@ impl Patch {
     }
 }
 
+fn text_value(text: &str) -> SavedValue {
+    SavedValue::Text(text.to_reg_value().bytes)
+}
+
 impl Change {
+    fn machine(&self) -> bool {
+        matches!(self, Self::Registry(patch) if patch.machine)
+    }
+
     fn valid(&self) -> bool {
         match self {
             Self::Registry(patch) => patch.valid(),
@@ -208,10 +267,17 @@ impl Change {
 
     fn title(&self) -> String {
         match self {
-            Self::Registry(patch) => safe_label(&format!(r"HKCU\{} [{}]", patch.key, patch.name)),
+            Self::Registry(patch) => {
+                let hive = if patch.machine { "HKLM" } else { "HKCU" };
+                safe_label(&format!(r"{hive}\{} [{}]", patch.key, patch.name))
+            }
             Self::Task { path, .. } => safe_label(&format!("Tarea {path}")),
         }
     }
+}
+
+fn hive(machine: bool) -> RegKey {
+    RegKey::predef(if machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER })
 }
 
 fn current(root: &RegKey, patch: &Patch) -> io::Result<Option<SavedValue>> {
@@ -247,8 +313,11 @@ fn change(
     }
 }
 
-fn journal_root() -> io::Result<PathBuf> {
-    Ok(native::known_folder(&FOLDERID_LocalAppData)?.join(r"LapiDefender\Repairs"))
+/// Los cambios del equipo se anotan en Archivos de programa: un programa sin permisos no puede
+/// falsificar una anotación para que «Deshacer» escriba en HKLM.
+fn journal_root(machine: bool) -> io::Result<PathBuf> {
+    let base = if machine { FOLDERID_ProgramFiles } else { FOLDERID_LocalAppData };
+    Ok(native::known_folder(&base)?.join(r"LapiDefender\Repairs"))
 }
 
 pub fn apply(change_request: &Change) -> io::Result<()> {
@@ -260,7 +329,8 @@ pub fn apply(change_request: &Change) -> io::Result<()> {
             "La reparación está fuera del alcance permitido.",
         ));
     }
-    let root = RegKey::predef(HKEY_CURRENT_USER);
+    let machine = change_request.machine();
+    let root = hive(machine);
     match change_request {
         Change::Registry(patch) if current(&root, patch)? != patch.before => {
             return Err(io::Error::other("La entrada cambió. Volvé a revisarla."));
@@ -270,8 +340,14 @@ pub fn apply(change_request: &Change) -> io::Result<()> {
         }
         _ => {}
     }
-    let path = journal_root()?;
-    quarantine::initialize_root(&path)?;
+    let path = journal_root(machine)?;
+    quarantine::initialize_root(&path).map_err(|error| {
+        if machine && error.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::other("Esta entrada es de todo el equipo. Abrí LapiDefender como administrador.")
+        } else {
+            error
+        }
+    })?;
     let journal = Journal {
         id: Uuid::new_v4(),
         at: Utc::now(),
@@ -293,7 +369,8 @@ fn read_journal(root: &Path, id: Uuid) -> io::Result<Journal> {
     let file = scan::open_local_file(&root.join(format!("{id}.json")), false)?;
     let journal: Journal =
         serde_json::from_reader(file.take(256 * 1024)).map_err(io::Error::other)?;
-    if journal.id != id || !journal.change.valid() {
+    let protected = journal_root(true).is_ok_and(|folder| folder == root);
+    if journal.id != id || !journal.change.valid() || (journal.change.machine() && !protected) {
         return Err(io::Error::other("El respaldo no es válido."));
     }
     Ok(journal)
@@ -303,10 +380,10 @@ pub fn undo(id: Uuid) -> io::Result<()> {
     let _guard = WRITES
         .lock()
         .map_err(|_| io::Error::other("Otra reparación se interrumpió."))?;
-    let journal = read_journal(&journal_root()?, id)?;
+    let journal = read_journal(&journal_root(false)?, id).or_else(|_| read_journal(&journal_root(true)?, id))?;
     match journal.change {
         Change::Registry(patch) => change(
-            &RegKey::predef(HKEY_CURRENT_USER),
+            &hive(patch.machine),
             &patch,
             &patch.after,
             &patch.before,
@@ -316,18 +393,23 @@ pub fn undo(id: Uuid) -> io::Result<()> {
 }
 
 pub fn backups() -> io::Result<Vec<Backup>> {
-    let folder = journal_root()?;
-    if !folder.try_exists()? {
-        return Ok(Vec::new());
+    let mut files = Vec::new();
+    for machine in [false, true] {
+        let folder = journal_root(machine)?;
+        if folder.try_exists()? {
+            files.extend(fs::read_dir(&folder)?);
+        }
     }
-    let root = RegKey::predef(HKEY_CURRENT_USER);
-    let mut rows = fs::read_dir(&folder)?
+    let mut rows = files
+        .into_iter()
         .filter_map(Result::ok)
-        .filter_map(|file| Uuid::parse_str(file.path().file_stem()?.to_str()?).ok())
-        .filter_map(|id| read_journal(&folder, id).ok())
+        .filter_map(|file| {
+            let path = file.path();
+            read_journal(path.parent()?, Uuid::parse_str(path.file_stem()?.to_str()?).ok()?).ok()
+        })
         .map(|journal| {
             let (can_undo, status) = match &journal.change {
-                Change::Registry(patch) => match current(&root, patch) {
+                Change::Registry(patch) => match current(&hive(patch.machine), patch) {
                     Ok(value) if value == patch.after => (true, "Aplicada"),
                     Ok(value) if value == patch.before => (false, "Entrada original presente"),
                     _ => (false, "La entrada cambió"),
@@ -362,6 +444,7 @@ fn remove_row(
         title,
         detail,
         patch: Change::Registry(Patch {
+            machine: false,
             key: key.into(),
             name,
             before: Some(value),
@@ -387,9 +470,12 @@ pub fn options() -> io::Result<Vec<OptionRow>> {
     let known: HashSet<_> = quarantine::list()?
         .into_iter()
         .filter(|entry| {
-            entry.detection.confidence == Confidence::Known
-                && signatures::HASHES.contains_key(entry.detection.sha256.as_str())
-                && !entry.original_exists()
+            let trusted = match entry.detection.confidence {
+                Confidence::Known => signatures::HASHES.contains_key(entry.detection.sha256.as_str()),
+                Confidence::Imported => true,
+                _ => false,
+            };
+            trusted && !entry.original_exists()
         })
         .map(|entry| normalized(&entry.detection.path))
         .collect();
@@ -411,6 +497,7 @@ pub fn options() -> io::Result<Vec<OptionRow>> {
                 title: "Windows · Desactivar proxy manual del usuario".into(),
                 detail,
                 patch: Change::Registry(Patch {
+                    machine: false,
                     key: INTERNET.into(),
                     name: "ProxyEnable".into(),
                     before: Some(SavedValue::Dword(1u32.to_le_bytes().to_vec())),
@@ -433,60 +520,56 @@ pub fn options() -> io::Result<Vec<OptionRow>> {
             ));
         }
     }
-    if !known.is_empty()
-        && let Ok((tasks, _)) = crate::audit::registered_tasks()
-    {
+    if let Ok((tasks, _)) = audit::registered_tasks() {
         for (path, xml) in tasks {
             if !allowed_task(&path) {
                 continue;
             }
-            let Some((command, args)) = task_command(&xml) else {
-                continue;
-            };
-            let Some(target) = command_target(&command, &args) else {
-                continue;
-            };
-            if known.contains(&normalized(&target))
+            let isolated = task_command(&xml)
+                .and_then(|(command, args)| command_target(&command, &args))
+                .filter(|target| known.contains(&normalized(target)));
+            if let Some(detail) = reason(isolated, audit::task_signals(&xml))
                 && let Some(digest) = task_digest(&xml)
             {
                 rows.push(OptionRow {
                     title: format!("Deshabilitar tarea · {}", safe_label(&path)),
-                    detail: safe_label(&format!(
-                        "Apunta al archivo ya aislado {}",
-                        target.display()
-                    )),
+                    detail,
                     patch: Change::Task { path, digest },
                 });
             }
         }
     }
-    for key_name in STARTUP {
-        let Ok(key) = root.open_subkey(key_name) else {
+    let entries = STARTUP.iter().map(|key| (false, *key));
+    let entries = entries.chain(STARTUP.iter().chain(&STARTUP_32).map(|key| (true, *key)));
+    for (machine, key_name) in entries {
+        let Ok(key) = hive(machine).open_subkey(key_name) else {
             continue;
         };
         for (name, value) in key.enum_values().filter_map(Result::ok) {
             let Some(value) = SavedValue::from_raw(value) else {
                 continue;
             };
-            let Some(command) = value.text().and_then(|text| startup_target(&text)) else {
+            let Some(command) = value.text() else {
                 continue;
             };
-            if known.contains(&normalized(&command)) {
-                rows.push(remove_row(
+            let isolated = startup_target(&command).filter(|target| known.contains(&normalized(target)));
+            if let Some(detail) = reason(isolated, audit::signals(&command, true)) {
+                let row = remove_row(
                     key_name,
                     name.clone(),
                     value,
                     format!("Quitar entrada de inicio · {}", safe_label(&name)),
-                    safe_label(&format!(
-                        "Apunta al archivo ya aislado {}",
-                        command.display()
-                    )),
-                ));
+                    detail,
+                );
+                rows.push(if machine { for_machine(row) } else { row });
             }
         }
     }
+    hidden_options(&known, &mut rows);
     let local = native::known_folder(&FOLDERID_LocalAppData)?;
     for (browser, root_key, files) in BROWSERS {
+        for machine in [false, true] {
+        let root = hive(machine);
         if let Ok(key) = root.open_subkey(root_key) {
             for &policy in POLICIES {
                 if let Some(value) = key
@@ -495,13 +578,14 @@ pub fn options() -> io::Result<Vec<OptionRow>> {
                     .and_then(SavedValue::from_raw)
                 {
                     let detail = display_value(&value);
-                    rows.push(remove_row(
+                    let row = remove_row(
                         root_key,
                         policy.into(),
                         value,
                         format!("{browser} · Quitar {policy}"),
                         detail,
-                    ));
+                    );
+                    rows.push(if machine { for_machine(row) } else { row });
                 }
             }
         }
@@ -520,14 +604,16 @@ pub fn options() -> io::Result<Vec<OptionRow>> {
                     continue;
                 };
                 let detail = display_value(&value);
-                rows.push(remove_row(
+                let row = remove_row(
                     &path,
                     name,
                     value,
                     format!("{browser} · Quitar entrada de {list}"),
                     detail,
-                ));
+                );
+                    rows.push(if machine { for_machine(row) } else { row });
             }
+        }
         }
         let data = normalized(&local.join(files));
         let ids: std::collections::BTreeSet<_> = known
@@ -565,6 +651,7 @@ pub fn options() -> io::Result<Vec<OptionRow>> {
                 title: format!("{browser} · Bloquear extensión"),
                 detail: format!("{id} · contiene un archivo conocido ya aislado"),
                 patch: Change::Registry(Patch {
+                    machine: false,
                     key: path.clone(),
                     name,
                     before: None,
@@ -574,6 +661,103 @@ pub fn options() -> io::Result<Vec<OptionRow>> {
         }
     }
     Ok(rows)
+}
+
+/// Por qué se ofrece una reparación: un archivo ya aislado o los indicios del diagnóstico.
+fn reason(isolated: Option<PathBuf>, signals: Vec<String>) -> Option<String> {
+    if let Some(target) = isolated {
+        return Some(safe_label(&format!("Apunta al archivo ya aislado {}", target.display().to_string().trim_start_matches(r"\\?\"))));
+    }
+    (!signals.is_empty()).then(|| format!("Sospechoso: {}. Quitalo si no lo reconocés", signals.join(", ").to_lowercase()))
+}
+
+fn for_machine(mut row: OptionRow) -> OptionRow {
+    if let Change::Registry(patch) = &mut row.patch {
+        patch.machine = true;
+    }
+    row.detail.push_str(" · de todo el equipo");
+    row
+}
+
+fn hidden_options(known: &HashSet<String>, rows: &mut Vec<OptionRow>) {
+    for file in persistence::startup_files().0 {
+        let isolated = startup_target(&file.command).filter(|target| known.contains(&normalized(target)));
+        let Some(detail) = reason(isolated, audit::startup_file_signals(&file)) else {
+            continue;
+        };
+        let mut patch = Patch {
+            machine: file.common,
+            key: STARTUP_FOLDER.into(),
+            name: file.name.clone(),
+            before: None,
+            after: Some(SavedValue::Binary([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].into())),
+        };
+        let Ok(before) = current(&hive(file.common), &patch) else {
+            continue;
+        };
+        patch.before = before;
+        // Si ya está apagado en el Administrador de tareas no hay nada para reparar.
+        if patch.valid() {
+            rows.push(OptionRow {
+                title: format!("Apagar en la carpeta Inicio · {}", safe_label(&file.name)),
+                detail,
+                patch: Change::Registry(patch),
+            });
+        }
+    }
+    for (machine, name, command) in persistence::winlogon() {
+        let mut patch = Patch {
+            machine,
+            key: persistence::WINLOGON.into(),
+            name: name.into(),
+            before: None,
+            after: machine.then(|| text_value("explorer.exe")),
+        };
+        let Ok(before) = current(&hive(machine), &patch) else {
+            continue;
+        };
+        patch.before = before;
+        if patch.valid() {
+            rows.push(OptionRow {
+                title: format!("Restaurar el escritorio de Windows · {name}"),
+                detail: safe_label(&format!("Ahora arranca con: {command}")),
+                patch: Change::Registry(patch),
+            });
+        }
+    }
+    let machine = hive(true);
+    for item in persistence::debuggers() {
+        if let Some(value) = machine
+            .open_subkey(&item.key)
+            .and_then(|key| key.get_raw_value("Debugger"))
+            .ok()
+            .and_then(SavedValue::from_raw)
+        {
+            rows.push(for_machine(remove_row(
+                &item.key,
+                "Debugger".into(),
+                value,
+                format!("Quitar reemplazo de {}", safe_label(&item.program)),
+                safe_label(&format!("En su lugar se abre: {}", item.command)),
+            )));
+        }
+    }
+    for service in persistence::services().unwrap_or_default() {
+        let isolated = startup_target(&service.image).filter(|target| known.contains(&normalized(target)));
+        if service.start >= 2 && let Some(detail) = reason(isolated, audit::service_signals(&service.image)) {
+            rows.push(for_machine(OptionRow {
+                title: format!("Deshabilitar servicio · {}", safe_label(&service.name)),
+                detail,
+                patch: Change::Registry(Patch {
+                    machine: true,
+                    key: format!(r"{}\{}", persistence::SERVICES, service.name),
+                    name: "Start".into(),
+                    before: Some(SavedValue::Dword(service.start.to_le_bytes().to_vec())),
+                    after: Some(SavedValue::Dword(4u32.to_le_bytes().to_vec())),
+                }),
+            }));
+        }
+    }
 }
 
 fn allowed_task(path: &str) -> bool {
@@ -841,6 +1025,34 @@ mod tests {
     }
 
     #[test]
+    fn machine_changes_stay_within_known_startup_points() {
+        let patch = |key: &str, name: &str, before, after| Patch { machine: true, key: key.into(), name: name.into(), before, after };
+        let dword = |value: u32| Some(SavedValue::Dword(value.to_le_bytes().to_vec()));
+        let service = format!(r"{}\Prueba", persistence::SERVICES);
+        assert!(patch(&service, "Start", dword(2), dword(4)).valid());
+        assert!(!patch(&service, "Start", dword(4), dword(2)).valid());
+        assert!(!patch(&service, "ImagePath", dword(2), dword(4)).valid());
+        assert!(!patch(&format!(r"{service}\Parameters"), "Start", dword(2), dword(4)).valid());
+        let command = Some(text_value("explorer.exe,otro.exe"));
+        assert!(patch(persistence::WINLOGON, "Shell", command.clone(), Some(text_value("explorer.exe"))).valid());
+        assert!(!patch(persistence::WINLOGON, "Shell", command.clone(), None).valid());
+        assert!(!patch(persistence::WINLOGON, "Userinit", command.clone(), None).valid());
+        assert!(patch(&format!(r"{}\app.exe", persistence::DEBUGGERS[0]), "Debugger", command.clone(), None).valid());
+        assert!(!patch(persistence::DEBUGGERS[0], "Debugger", command, None).valid());
+    }
+
+    #[test]
+    fn startup_folder_can_only_be_switched_off() {
+        let off = Some(SavedValue::Binary(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let on = Some(SavedValue::Binary(vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let patch = |before: &Option<SavedValue>, after: &Option<SavedValue>| Patch {
+            machine: false, key: STARTUP_FOLDER.into(), name: "a.lnk".into(), before: before.clone(), after: after.clone(),
+        };
+        assert!(patch(&None, &off).valid() && patch(&on, &off).valid());
+        assert!(!patch(&off, &on).valid() && !patch(&on, &None).valid());
+    }
+
+    #[test]
     fn registry_change_round_trips_an_isolated_fixture() {
         let root = RegKey::predef(HKEY_CURRENT_USER);
         let path = format!(r"Software\LapiDefender-test-{}", Uuid::new_v4());
@@ -849,6 +1061,7 @@ mod tests {
             key.set_value("fixture", &"original")?;
             let original = Some(SavedValue::from_raw(key.get_raw_value("fixture")?).unwrap());
             let patch = Patch {
+            machine: false,
                 key: path.clone(),
                 name: "fixture".into(),
                 before: original,
@@ -879,6 +1092,7 @@ mod tests {
         );
         assert!(startup_target("relative.exe --argument").is_none());
         let patch = Patch {
+            machine: false,
             key: STARTUP[0].into(),
             name: Uuid::new_v4().to_string(),
             before: SavedValue::from_raw("missing".to_reg_value()),

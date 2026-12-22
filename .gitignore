@@ -5,3 +5,4 @@ target/
 /*.exe
 ui/icon.ico
 INGENIERIA-INVERSA.md
+web/node_modules/

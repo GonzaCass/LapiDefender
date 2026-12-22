@@ -2,7 +2,7 @@
 ; %LOCALAPPDATA%\Programs\LapiDefender, sin pedir permisos de administrador.
 
 #define MyAppName "LapiDefender"
-#define MyAppVersion "1.5.0"
+#define MyAppVersion "1.6.0"
 #define MyAppPublisher "GonzaCass"
 #define MyAppURL "https://github.com/GonzaCass/LapiDefender"
 #define MyAppExeName "LapiDefender.exe"

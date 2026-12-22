@@ -30,14 +30,17 @@ pub static HASHES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new
             (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 .then_some((hash, "Indicador de BlackLotus"))
         }))
+        .chain([(EICAR, "EICAR (archivo de prueba, no es un virus)")])
         .chain(CLICKFIX.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once('\t')))
         .collect()
 });
 
 pub fn source(family: &str) -> &'static str {
-    if family.starts_with("ClickFix (PDF Viewer)") { "Microsoft Threat Intelligence" } else { "ESET Research" }
+    if family.starts_with("EICAR") { "prueba estándar de antivirus" } else if family.starts_with("ClickFix (PDF Viewer)") { "Microsoft Threat Intelligence" } else { "ESET Research" }
 }
 
+/// SHA-256 de los 68 bytes de EICAR, que todos los antivirus detectan para poder probarlos.
+const EICAR: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
 const HSB_LIMIT: u64 = 24 * 1024 * 1024;
 
 #[derive(Default)]
@@ -227,7 +230,7 @@ mod tests {
 
     #[test]
     fn bundled_hashes_cover_multiple_families() {
-        assert_eq!(HASHES.len(), 5025);
+        assert_eq!(HASHES.len(), 5026);
         assert!(HASHES.values().any(|value| *value == "Lumma Stealer"));
         assert!(HASHES.values().any(|value| *value == "HotPage (adware)"));
         assert!(

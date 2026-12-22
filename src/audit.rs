@@ -18,7 +18,7 @@ use windows::{
 };
 use winreg::{RegKey, enums::*};
 
-use crate::native;
+use crate::{native, persistence};
 
 const EVENT_LIMIT: usize = 250;
 const DAYS: u32 = 7;
@@ -201,6 +201,8 @@ pub fn run() -> Report {
             ("Historial Win+R", scope.spawn(run_mru)),
             ("Inicio automático", scope.spawn(startup)),
             ("Tareas programadas", scope.spawn(tasks)),
+            ("Arranques ocultos", scope.spawn(hidden_startup)),
+            ("Protección de Windows", scope.spawn(protection)),
             ("Políticas de navegador", scope.spawn(browser_policies)),
         ];
         for log in EVENT_LOGS {
@@ -269,7 +271,7 @@ fn run_mru() -> Source {
     result
 }
 
-fn registry_roots() -> [(isize, u32, &'static str); 3] {
+pub(crate) fn registry_roots() -> [(isize, u32, &'static str); 3] {
     [
         (HKEY_CURRENT_USER, 0, "HKCU"),
         (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, "HKLM 64 bits"),
@@ -311,8 +313,129 @@ fn startup() -> Source {
             }
         }
     }
+    let (files, failures) = persistence::startup_files();
+    failed += failures;
+    for file in &files {
+        let folder = if file.common { "Carpeta Inicio de todos los usuarios" } else { "Carpeta Inicio" };
+        result.add(
+            Level::Review,
+            format!(r"{folder}\{}", safe_label(&file.name)),
+            startup_file_signals(file),
+        );
+    }
     result.complete = failed == 0;
-    result.status = format!("{total} entradas Run y RunOnce · {failed} errores");
+    result.status = format!("{total} entradas Run y RunOnce · {} en la carpeta Inicio · {failed} errores", files.len());
+    result
+}
+
+pub(crate) fn startup_file_signals(file: &persistence::StartupFile) -> Vec<String> {
+    let mut found = signals(&file.command, true);
+    if found.is_empty() && SCRIPT.is_match(&file.command) {
+        found.push("Script que se ejecuta al iniciar sesión".into());
+    }
+    found
+}
+
+pub(crate) fn service_signals(image: &str) -> Vec<String> {
+    let mut found = signals(image, true);
+    if found.is_empty() && WRITABLE.is_match(image) {
+        found.push("Servicio en una carpeta que cualquier programa puede modificar".into());
+    }
+    found
+}
+
+fn hidden_startup() -> Source {
+    let mut result = Source::new("Arranques ocultos");
+    let mut problems = Vec::new();
+    for (machine, name, _) in persistence::winlogon() {
+        let hive = if machine { "HKLM" } else { "HKCU" };
+        result.add(
+            Level::Review,
+            format!(r"{hive}\{} [{name}]", persistence::WINLOGON),
+            vec!["Reemplaza el arranque normal del escritorio de Windows".into()],
+        );
+    }
+    for item in persistence::debuggers() {
+        result.add(
+            Level::Review,
+            format!("Al abrir {}", safe_label(&item.program)),
+            vec!["Windows ejecuta otro programa en su lugar (Debugger)".into()],
+        );
+    }
+    let services = persistence::services().unwrap_or_else(|_| {
+        problems.push("servicios sin leer");
+        Vec::new()
+    });
+    for service in &services {
+        result.add(
+            Level::Review,
+            format!("Servicio {}", safe_label(&service.name)),
+            service_signals(&service.image),
+        );
+    }
+    match persistence::wmi_consumers() {
+        Ok(items) => {
+            for (name, command) in items {
+                let mut found = vec!["Evento WMI que ejecuta un programa o script".to_owned()];
+                found.extend(signals(&command, true));
+                result.add(Level::Review, format!("WMI · {}", safe_label(&name)), found);
+            }
+        }
+        Err(_) => problems.push("WMI requiere permisos de administrador"),
+    }
+    result.complete = problems.is_empty();
+    result.status = format!("{} servicios, Winlogon, depuradores y WMI", services.len());
+    for problem in problems {
+        result.status.push_str(&format!(" · {problem}"));
+    }
+    result
+}
+
+fn protection() -> Source {
+    let mut result = Source::new("Protección de Windows");
+    let mut problems = Vec::new();
+    if persistence::realtime_off() {
+        result.add(
+            Level::Review,
+            "Microsoft Defender".into(),
+            vec!["La protección en tiempo real está apagada. Si no la apagaste vos, prendela en Seguridad de Windows".into()],
+        );
+    }
+    match persistence::exclusions() {
+        Ok(items) => {
+            for item in items {
+                let risky = WRITABLE.is_match(&format!(r"{item}\")) || item.trim_end_matches('\\').ends_with(':');
+                result.add(
+                    if risky { Level::Review } else { Level::Info },
+                    format!("Exclusión {}", safe_label(&item)),
+                    vec!["Defender no lo revisa. Se quita en Seguridad de Windows, Exclusiones".into()],
+                );
+            }
+        }
+        Err(_) => problems.push("las exclusiones requieren permisos de administrador"),
+    }
+    match persistence::hosts_blocks() {
+        Ok(sites) if !sites.is_empty() => result.add(
+            Level::Review,
+            r"System32\drivers\etc\hosts".into(),
+            vec![format!("Bloquea o desvía sitios de seguridad: {}", sites.join(", "))],
+        ),
+        Ok(_) => {}
+        Err(_) => problems.push("hosts sin leer"),
+    }
+    if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(format!(r"{STARTUP}\Internet Settings")) {
+        if key.get_value::<u32, _>("ProxyEnable").is_ok_and(|on| on == 1) {
+            result.add(Level::Info, "Proxy del usuario".into(), vec!["Tu navegación pasa por otro equipo o programa".into()]);
+        }
+        if key.get_value::<String, _>("AutoConfigURL").is_ok_and(|url| !url.is_empty()) {
+            result.add(Level::Info, "Configuración automática de proxy".into(), vec!["Un archivo externo decide por dónde navegás".into()]);
+        }
+    }
+    result.complete = problems.is_empty();
+    result.status = "Defender, exclusiones, hosts y proxy".into();
+    for problem in problems {
+        result.status.push_str(&format!(" · {problem}"));
+    }
     result
 }
 
@@ -394,7 +517,23 @@ fn browser_policies() -> Source {
     result
 }
 
-fn task_signals(xml: &str) -> Vec<String> {
+/// Lo que ejecuta una tarea, en una línea. Vacío si no abre un programa.
+pub(crate) fn task_commands(xml: &str) -> String {
+    let Ok(doc) = Document::parse(xml) else {
+        return String::new();
+    };
+    let Some(actions) = child(doc.root_element(), "Actions") else {
+        return String::new();
+    };
+    let commands: Vec<String> = actions
+        .children()
+        .filter(|node| node.has_tag_name("Exec"))
+        .map(|action| format!("{} {}", text(action, "Command"), text(action, "Arguments")).trim().to_owned())
+        .collect();
+    commands.join(" ; ")
+}
+
+pub(crate) fn task_signals(xml: &str) -> Vec<String> {
     let Ok(doc) = Document::parse(xml) else {
         return Vec::new();
     };

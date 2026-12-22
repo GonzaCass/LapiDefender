@@ -22,15 +22,20 @@
 - **Resumen antes de mover nada:** cada hallazgo muestra qué es, dónde está y por qué se marcó. Solo se aíslan los archivos que confirmás.
 - **Cuarentena reversible:** los archivos se guardan como datos inertes en `%LOCALAPPDATA%\LapiDefender\Quarantine` y se pueden restaurar a su lugar.
 - **Revisión de Win+R y del sistema (solo lectura):**
-  - Revisa el historial de Win+R, las entradas Run y RunOnce, las tareas programadas, las políticas forzadas de Chrome, Edge y Brave, y los eventos de Defender y de PowerShell.
+  - Revisa el historial de Win+R, las entradas Run y RunOnce, la carpeta Inicio, los servicios, las tareas programadas, los arranques ocultos (Winlogon, depuradores y WMI), las políticas forzadas de Chrome, Edge y Brave, y los eventos de Defender y de PowerShell.
+  - Avisa si Defender está apagado o tiene exclusiones, y si el archivo `hosts` bloquea sitios de seguridad.
   - Marca comandos codificados, descargas que se ejecutan en el acto, intérpretes ocultos y scripts en carpetas temporales.
+- **Antes y después:**
+  - Guarda una foto del sistema la primera vez que lo abrís, y podés sacar más. Al comparar muestra qué se agregó, qué cambió y qué desapareció.
+  - Compara programas de inicio, tareas, servicios, controladores, programas instalados, extensiones y políticas de Chrome, Edge y Brave, proxy, DNS, `hosts` y la protección de Windows.
+  - La foto es solo texto y queda en `%LOCALAPPDATA%\LapiDefender\Snapshots`. Si la PC ya estaba infectada al sacarla, eso no aparece como cambio.
 - **Memoria y controladores:**
   - Muestra regiones privadas de código en procesos accesibles, controladores registrados en ubicaciones de usuario y eventos de integridad de código.
   - Los avisos que también aparecen en aplicaciones legítimas quedan agrupados aparte.
 - **Reparaciones con respaldo:**
   - Quita páginas de inicio, buscadores, proxy y extensiones forzadas de Chrome, Edge y Brave.
-  - Desactiva las entradas de inicio y las tareas que ejecutan un archivo ya puesto en cuarentena.
-  - Cada cambio pide confirmación, se guarda en `%LOCALAPPDATA%\LapiDefender\Repairs` y se puede deshacer.
+  - Desactiva las entradas de inicio, las tareas y los servicios que ejecutan un archivo en cuarentena o un comando sospechoso, y restaura el arranque normal del escritorio de Windows.
+  - Cada cambio pide confirmación, guarda un respaldo y se puede deshacer. Los de todo el equipo requieren permisos de administrador.
 - **Recuperación:**
   - Desde un Windows de confianza, revisa otra instalación ya montada (controladores, Temp y la sección SYSTEM del registro) o una partición EFI.
   - El volumen del Windows activo queda protegido.
@@ -46,7 +51,7 @@
 
 ## Cobertura
 
-- **Base inicial:** 5.025 huellas SHA-256 y dos reglas YARA.
+- **Base inicial:** 5.026 huellas SHA-256 y dos reglas YARA.
 - **Familias incluidas:** Lumma, RedLine, StealC, Emotet y RansomHub, además de indicadores de BlackLotus y de una campaña ClickFix con una extensión falsa de navegador. Fuentes: [ESET Research](https://github.com/eset/malware-ioc) y [Microsoft Threat Intelligence](https://www.microsoft.com/en-us/security/blog/2026/12/08/clickfix-campaign-targets-crypto-users-with-ai-coding-agent/).
 - **Reglas YARA:** las aplica el motor de código abierto [Boreal](https://github.com/vthib/boreal).
 - **Heurísticas propias:** marcan ejecutables y scripts sospechosos. Lo que no es una coincidencia exacta queda «para revisar», no se aísla automáticamente y nunca se marca solo por heurística a un ejecutable con firma digital válida.
@@ -57,8 +62,8 @@ LapiDefender **no reemplaza a un antivirus residente**: dejá activado Microsoft
 
 Descargá desde [Releases](https://github.com/GonzaCass/LapiDefender/releases/latest):
 
-- `LapiDefender-Setup-1.5.0.exe`: se instala para tu usuario en `%LOCALAPPDATA%\Programs\LapiDefender` y se desinstala desde Configuración de Windows.
-- `LapiDefender-1.5.0-portable-windows-x64.exe`: no requiere instalación.
+- `LapiDefender-Setup-1.6.0.exe`: se instala para tu usuario en `%LOCALAPPDATA%\Programs\LapiDefender` y se desinstala desde Configuración de Windows.
+- `LapiDefender-1.6.0-portable-windows-x64.exe`: no requiere instalación.
 
 **Requisitos:** Windows 10 / 11 (x64) con WebView2, que ya viene instalado en Windows.
 
@@ -69,12 +74,15 @@ Descargá desde [Releases](https://github.com/GonzaCass/LapiDefender/releases/la
 
 ## Línea de comandos
 
-Con la salida redirigida, el ejecutable funciona como herramienta de solo lectura y nunca pide permisos:
+Con la salida redirigida, el ejecutable funciona como herramienta de consola: no modifica el sistema ni pide permisos.
 
 ```powershell
 LapiDefender.exe analizar [ruta]      # JSON con los hallazgos
 LapiDefender.exe analizar --completo  # discos fijos
 LapiDefender.exe diagnostico --json   # revisión del sistema
+LapiDefender.exe reparaciones         # qué se puede reparar, sin cambiar nada
+LapiDefender.exe foto                 # guarda cómo está el sistema ahora
+LapiDefender.exe cambios              # compara el sistema con la última foto
 LapiDefender.exe integridad           # memoria, controladores y eventos de integridad
 LapiDefender.exe recuperacion E:\     # otra instalación de Windows ya montada
 LapiDefender.exe recuperacion-efi S:\ # una partición EFI ya montada
@@ -87,6 +95,8 @@ cargo test --release --locked
 cargo build --release --locked
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\lapidefender.iss
 ```
+
+La interfaz está hecha con React y Tailwind en `web/`. El resultado ya viene en `ui/app`, así que Node solo hace falta para cambiarla: `npm install` y `npm run build` dentro de `web/`, y después `cargo build`.
 
 El ejecutable queda en `target/release/LapiDefender.exe`.
 
